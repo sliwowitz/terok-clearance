@@ -20,6 +20,14 @@ class TestPublicApi:
     def test_all_exports(self):
         expected = {
             "ALL_NOTIFY_CATEGORIES",
+            "ApprovalConflict",
+            "ApprovalInbox",
+            "ApprovalRefused",
+            "ApprovalRequest",
+            "ApprovalSnapshot",
+            "ApprovalState",
+            "DecisionOutcome",
+            "InboxFull",
             "COMMANDS",
             "CallbackNotifier",
             "ClearanceClient",

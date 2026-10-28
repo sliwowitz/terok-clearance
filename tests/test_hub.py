@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from terok_clearance.domain.approvals import ApprovalState
 from terok_clearance.domain.events import ClearanceEvent
-from terok_clearance.hub.server import ClearanceHub, _translate_reader_event, _VerdictPhase
+from terok_clearance.hub.server import ClearanceHub, _translate_reader_event
 from terok_clearance.wire.errors import (
     InvalidAction,
     ShieldCliFailed,
@@ -34,6 +35,7 @@ from .conftest import (
     CONTAINER_SHORT_ID,
     DEST_IP,
     DOMAIN,
+    DOMAIN_ALT,
     OTHER_SHORT_ID,
     TIER_REFUSAL_ADVICE,
     TIER_REFUSAL_STDERR,
@@ -255,29 +257,29 @@ class TestUpdateLiveVerdicts:
         """Domain beats raw IP — shield dispatches ``allow_domain`` on shape."""
         hub = _hub()
         hub._update_live_verdicts(_blocked())
-        record = hub._live_verdicts[f"{CONTAINER}:1"]
-        assert (record.container, record.dest) == (CONTAINER, DOMAIN)
+        record = hub._inbox.get(f"{CONTAINER}:1")
+        assert (record.subject.container, record.subject.dest) == (CONTAINER, DOMAIN)
 
     def test_connection_blocked_falls_back_to_dest_when_no_domain(self) -> None:
         """Readers without dnsmasq resolution pass an empty domain."""
         hub = _hub()
         hub._update_live_verdicts(_blocked(domain=""))
-        record = hub._live_verdicts[f"{CONTAINER}:1"]
-        assert (record.container, record.dest) == (CONTAINER, DEST_IP)
+        record = hub._inbox.get(f"{CONTAINER}:1")
+        assert (record.subject.container, record.subject.dest) == (CONTAINER, DEST_IP)
 
     def test_shield_down_purges_bindings_for_container(self) -> None:
         """Bypass means pending blocks are stale; drop them."""
         hub = _hub()
         hub._update_live_verdicts(_blocked(f"{CONTAINER}:1"))
-        hub._update_live_verdicts(_blocked(f"{CONTAINER}:2"))
+        hub._update_live_verdicts(_blocked(f"{CONTAINER}:2", domain=DOMAIN_ALT))
         hub._update_live_verdicts(ClearanceEvent(type="shield_down", container=CONTAINER))
-        assert hub._live_verdicts == {}
+        assert hub._inbox.snapshot().requests == ()
 
     def test_container_exited_purges_bindings(self) -> None:
         hub = _hub()
         hub._update_live_verdicts(_blocked())
         hub._update_live_verdicts(ClearanceEvent(type="container_exited", container=CONTAINER))
-        assert hub._live_verdicts == {}
+        assert hub._inbox.snapshot().requests == ()
 
     def test_unrelated_container_not_purged(self) -> None:
         """ShieldDown for container A mustn't drop bindings for container B."""
@@ -295,8 +297,8 @@ class TestUpdateLiveVerdicts:
             )
         )
         hub._update_live_verdicts(ClearanceEvent(type="shield_down", container="other"))
-        assert f"{CONTAINER}:1" in hub._live_verdicts
-        assert "other:9" not in hub._live_verdicts
+        assert hub._inbox.get(f"{CONTAINER}:1") is not None
+        assert hub._inbox.get("other:9") is None
 
 
 # ── Fan-out ───────────────────────────────────────────────────────────
@@ -374,7 +376,7 @@ class TestApplyVerdict:
         assert exc_info.value.expected_container == CONTAINER
         assert exc_info.value.got_container == "wrong-container"
         # Entry survives so a subsequent matching verdict still works.
-        assert f"{CONTAINER}:1" in hub._live_verdicts
+        assert hub._inbox.get(f"{CONTAINER}:1") is not None
 
     @pytest.mark.asyncio
     async def test_success_fans_out_verdict_applied_event(self) -> None:
@@ -387,7 +389,7 @@ class TestApplyVerdict:
         ok = await hub._apply_verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow")
 
         assert ok is True
-        assert hub._live_verdicts[f"{CONTAINER}:1"].phase is _VerdictPhase.APPLIED
+        assert hub._inbox.get(f"{CONTAINER}:1").state is ApprovalState.APPLIED
         # Every subscriber sees a verdict_applied event.
         event = q.get_nowait()
         assert event.type == "verdict_applied"
@@ -422,7 +424,7 @@ class TestApplyVerdict:
         with pytest.raises(ShieldCliFailed):
             await hub._apply_verdict(CONTAINER, request_id, DOMAIN, "allow")
 
-        assert hub._live_verdicts[request_id].phase is _VerdictPhase.UNKNOWN
+        assert hub._inbox.get(request_id).state is ApprovalState.UNKNOWN
         with pytest.raises(UnknownRequest):
             await hub._apply_verdict(CONTAINER, request_id, DOMAIN, "allow")
 
@@ -513,7 +515,7 @@ class TestRelayReaderEvent:
         assert event.type == "connection_blocked"
         assert event.request_id == f"{CONTAINER}:1"
         # Authz binding recorded for the follow-up Verdict.
-        assert f"{CONTAINER}:1" in hub._live_verdicts
+        assert hub._inbox.get(f"{CONTAINER}:1") is not None
 
     @pytest.mark.asyncio
     async def test_unknown_type_is_silently_dropped(self) -> None:
@@ -668,23 +670,22 @@ class TestVerdictTtlExpiry:
         hub = ClearanceHub()
         assert hub.verdict_ttl == DEFAULT_VERDICT_TTL
 
-    def test_cleanup_removes_stale_entries(self) -> None:
+    def test_cleanup_removes_stale_entries(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Entries older than the TTL are removed by cleanup."""
-        import time
+        import terok_clearance.hub.server as hub_module
 
+        clock = SimpleNamespace(now=0.0)
+        monkeypatch.setattr(hub_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
         hub = _hub(verdict_ttl=1.0)  # 1 second TTL
         hub._update_live_verdicts(_blocked(f"{CONTAINER}:1"))
-        hub._update_live_verdicts(_blocked(f"{CONTAINER}:2"))
-        assert len(hub._live_verdicts) == 2
-
-        # Backdate the first entry
-        rid = f"{CONTAINER}:1"
-        hub._live_verdicts[rid] = replace(hub._live_verdicts[rid], deadline=time.monotonic() - 2.0)
-
+        clock.now = 0.5
+        hub._update_live_verdicts(_blocked(f"{CONTAINER}:2", domain=DOMAIN_ALT))
+        assert len(hub._inbox.snapshot().requests) == 2
+        clock.now = 1.0
         removed = hub._cleanup_stale_verdicts()
         assert removed == 1
-        assert f"{CONTAINER}:1" not in hub._live_verdicts
-        assert f"{CONTAINER}:2" in hub._live_verdicts
+        assert hub._inbox.get(f"{CONTAINER}:1") is None
+        assert hub._inbox.get(f"{CONTAINER}:2") is not None
 
     def test_cleanup_keeps_fresh_entries(self) -> None:
         """Entries newer than the TTL are kept."""
@@ -692,24 +693,24 @@ class TestVerdictTtlExpiry:
         hub._update_live_verdicts(_blocked())
         removed = hub._cleanup_stale_verdicts()
         assert removed == 0
-        assert len(hub._live_verdicts) == 1
+        assert len(hub._inbox.snapshot().requests) == 1
 
     def test_cleanup_noop_when_ttl_disabled(self) -> None:
         """Cleanup is a no-op when expiry is disabled."""
         hub = _hub(verdict_ttl=None)
         hub._update_live_verdicts(_blocked())
-        assert hub._live_verdicts[f"{CONTAINER}:1"].deadline is None
+        assert hub._inbox.get(f"{CONTAINER}:1").deadline is None
         removed = hub._cleanup_stale_verdicts()
         assert removed == 0
-        assert len(hub._live_verdicts) == 1
+        assert len(hub._inbox.snapshot().requests) == 1
 
     def test_record_removed_on_lifecycle_purge(self) -> None:
         """Lifecycle events remove the complete authorization record."""
         hub = _hub(verdict_ttl=3600.0)
         hub._update_live_verdicts(_blocked(f"{CONTAINER}:1"))
-        assert hub._live_verdicts[f"{CONTAINER}:1"].deadline is not None
+        assert hub._inbox.get(f"{CONTAINER}:1").deadline is not None
         hub._update_live_verdicts(ClearanceEvent(type="shield_down", container=CONTAINER))
-        assert f"{CONTAINER}:1" not in hub._live_verdicts
+        assert hub._inbox.get(f"{CONTAINER}:1") is None
 
     def test_success_retains_consumed_record_until_deadline(self) -> None:
         """A duplicate observation cannot reuse a completed request."""
@@ -718,22 +719,22 @@ class TestVerdictTtlExpiry:
         hub._verdict_client.apply = AsyncMock(return_value=(True, ""))
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        deadline = hub._live_verdicts[rid].deadline
+        deadline = hub._inbox.get(rid).deadline
 
         asyncio.run(hub._apply_verdict(CONTAINER, rid, DOMAIN, "allow"))
-        assert hub._live_verdicts[rid].phase is _VerdictPhase.APPLIED
-        assert hub._live_verdicts[rid].deadline == deadline
+        assert hub._inbox.get(rid).state is ApprovalState.APPLIED
+        assert hub._inbox.get(rid).deadline == deadline
 
     def test_record_preserved_on_verdict_mismatch(self) -> None:
         """A mismatched verdict never claims the authorization."""
         hub = _hub(verdict_ttl=3600.0)
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        original = hub._live_verdicts[rid]
+        original = hub._inbox.get(rid)
 
         with pytest.raises(VerdictTupleMismatch):
             asyncio.run(hub._apply_verdict(CONTAINER, rid, "wrong-dest", "allow"))
-        assert hub._live_verdicts[rid] is original
+        assert hub._inbox.get(rid) is original
 
 
 class TestReadVerdictTtlFromConfig:
@@ -799,13 +800,13 @@ class TestReadVerdictTtlFromConfig:
         hub._verdict_client.apply = AsyncMock(return_value=(False, "shield failed"))
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        deadline = hub._live_verdicts[rid].deadline
+        deadline = hub._inbox.get(rid).deadline
 
         with pytest.raises(ShieldCliFailed):
             asyncio.run(hub._apply_verdict(CONTAINER, rid, DOMAIN, "allow"))
 
-        assert hub._live_verdicts[rid].phase is _VerdictPhase.UNKNOWN
-        assert hub._live_verdicts[rid].deadline == deadline
+        assert hub._inbox.get(rid).state is ApprovalState.UNKNOWN
+        assert hub._inbox.get(rid).deadline == deadline
 
 
 # ── Mute: who is asked, not what the shield did ───────────────────────
@@ -866,7 +867,48 @@ class TestMute:
         await hub._set_mute(CONTAINER_SHORT_ID, True)
         await hub._relay_reader_event(_reader_pending())
 
-        assert hub._live_verdicts == {}
+        assert not hub._inbox.snapshot().requests
+
+    @pytest.mark.asyncio
+    async def test_mute_does_not_revoke_an_existing_pending_claim(self) -> None:
+        """Mute gates future prompts, not the authority of an already displayed question."""
+        hub, _ = _per_container_hub()
+        await hub._relay_reader_event(_reader_pending())
+        request_id = f"{CONTAINER_SHORT_ID}:1"
+        pending = hub._inbox.get(request_id)
+        hub._verdict_client.apply = AsyncMock(return_value=(True, ""))
+
+        await hub._set_mute(CONTAINER_NAME, True)
+
+        assert hub._inbox.get(request_id) is pending
+        assert await hub._apply_verdict(CONTAINER_SHORT_ID, request_id, DOMAIN, "allow")
+
+    @pytest.mark.asyncio
+    async def test_mute_keeps_applying_and_unknown_visible(self) -> None:
+        """Silencing future questions never hides a dispatched effect's uncertain outcome."""
+        hub, queue = _per_container_hub()
+        await hub._relay_reader_event(_reader_pending())
+        request_id = queue.get_nowait().request_id
+
+        async def mute_while_applying(*_args):
+            applying = hub._inbox.get(request_id)
+            assert applying.state is ApprovalState.APPLYING
+            await hub._set_mute(CONTAINER_NAME, True)
+            assert hub._inbox.get(request_id) is applying
+            return False, "Reply lost"
+
+        hub._verdict_client.apply = AsyncMock(side_effect=mute_while_applying)
+        with pytest.raises(ShieldCliFailed):
+            await hub._apply_verdict(CONTAINER_SHORT_ID, request_id, DOMAIN, "allow")
+
+        unknown = hub._inbox.get(request_id)
+        assert unknown.state is ApprovalState.UNKNOWN
+        event = queue.get_nowait()
+        assert event.type == "verdict_applied" and not event.ok
+        assert event.reason == "Reply lost"
+        await hub._relay_reader_event(_reader_pending(request_id=f"{CONTAINER_SHORT_ID}:2"))
+        assert hub._inbox.get(request_id) is unknown
+        assert queue.empty()
 
     @pytest.mark.asyncio
     async def test_unmuting_brings_the_prompts_back(self) -> None:
@@ -974,15 +1016,31 @@ class TestPerContainerIdentity:
         assert q.get_nowait().container == CONTAINER_SHORT_ID
 
     @pytest.mark.asyncio
+    async def test_alias_observations_coalesce_to_one_immutable_binding(self) -> None:
+        """Identity normalization happens before inbox subject equality and coalescing."""
+        hub, queue = _per_container_hub()
+        first_id = f"{CONTAINER_SHORT_ID}:1"
+        await hub._relay_reader_event(_reader_pending(container=CONTAINER_NAME))
+        first = hub._inbox.get(first_id)
+        await hub._relay_reader_event(
+            _reader_pending(container=CONTAINER_FULL_ID, request_id=f"{CONTAINER_SHORT_ID}:2")
+        )
+
+        assert hub._inbox.snapshot().requests == (first,)
+        assert first.subject.container == CONTAINER_SHORT_ID
+        assert hub._inbox.get(first_id) is first
+        assert [queue.get_nowait().request_id for _ in range(2)] == [first_id, first_id]
+
+    @pytest.mark.asyncio
     async def test_shield_down_by_name_retires_short_id_bindings(self) -> None:
         """A shield drop under the name releases the prompts the reader raised by short id."""
         hub, _ = _per_container_hub()
         await hub._relay_reader_event(_reader_pending())
-        assert hub._live_verdicts
+        assert hub._inbox.snapshot().requests
 
         await hub._relay_reader_event({"type": "shield_down", "container": CONTAINER_NAME})
 
-        assert hub._live_verdicts == {}
+        assert not hub._inbox.snapshot().requests
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("alias", [CONTAINER_FULL_ID, CONTAINER_NAME])

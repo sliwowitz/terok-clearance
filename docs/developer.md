@@ -81,7 +81,7 @@ namespace behavior, which needs separate host-level validation.
 ### Module structure
 
 ```text
-domain/             — ClearanceEvent, VerdictAction, Dossier (pure types)
+domain/             — typed events and the in-process ApprovalInbox
 wire/               — varlink interface definitions, typed errors, socket helpers
 hub/                — ClearanceHub varlink server + event ingester
 verdict/            — VerdictServer / VerdictClient (applies verdicts via `terok-shield allow|deny`)
@@ -91,6 +91,41 @@ runtime/            — shared serve() helpers for the standalone entry points
 cli/ + commands.py  — the `terok-clearance-hub` CLI registry
 __init__            — public API re-exports
 ```
+
+### Reusable approval inbox
+
+`ApprovalInbox[T]` is an independent, in-memory library component. A trusted
+adapter supplies an immutable subject and one async effect callback returning
+`DecisionOutcome`. It owns transport timeouts, source discovery and authoritative
+invalidation. The core imports neither Shield tooling, varlink nor D-Bus;
+applications share the library, not running hub instances.
+
+`offer(id, subject, deadline)` fixes the binding and monotonic deadline.
+`decide(id, action, revision=...)` accepts only Allow/Deny on the current Pending
+revision while the source is available. The claim precedes the first await;
+an exception, cancellation or unconfirmed reply leaves Unknown, without retry.
+Invalidation removes ownership, so a late completion cannot resurrect a request.
+Revisions distinguish bindings within this inbox's lifetime, not across restarts.
+
+`watch()` yields a complete initial snapshot, then coalesced current state.
+One wakeup flag per observer replaces an event queue: slow observers skip
+intermediate states, not retained requests. Close the iterator when finished.
+Source unavailability is separate from an empty inbox. Capacity defaults to
+1024 records; admission fails explicitly instead of evicting retained decisions.
+Adapters retire expired Pending/Applied records with `expire()`; Applying and
+Unknown require explicit invalidation.
+
+Shield uses this same core. Its adapter coalesces Pending observations by
+container and effective destination (domain or IP), retaining the first ID and
+deadline. Packet ports do not narrow today's grant. Duplicate observation IDs
+are not additional authorizations. This is not durable replay suppression:
+retired or discarded IDs are not retained as delivery receipts.
+
+The existing Shield wire API and its live-event subscribers remain unchanged;
+they do **not** yet consume the snapshot interface. Snapshot delivery to those
+frontends, persistence and reliable reader handoff are separate increments.
+`test_approval_enrollment.py` proves independent library reuse with a fake
+enrollment adapter, not an HTTP integration or a working computeMCP UI.
 
 ### Verdict outcomes
 
@@ -109,7 +144,7 @@ wire event `verdict_applied` with `ok=false` carries this uncertainty without
 changing the Shield-facing API. Expiry limits new decisions, not remote
 effects already in flight.
 
-This state is in-memory and live-delivered, not a durable approval inbox.
+Shield's state is in-memory and live-delivered, not a durable approval inbox.
 Unknown records are retained until lifecycle invalidation or hub shutdown;
 they do not expire silently. Reconnection replay, running-instance fencing
 and serialization with external policy writers are not provided here.

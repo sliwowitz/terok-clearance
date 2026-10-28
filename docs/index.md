@@ -186,6 +186,8 @@ terok-clearance-hub clearance               # interactive terminal UI
 
 | Symbol | Description |
 |--------|-------------|
+| `ApprovalInbox`, `ApprovalRequest`, `ApprovalSnapshot` | Independent typed approval state and coalesced current-state observations |
+| `ApprovalState`, `DecisionOutcome` | Pending, Applying, Applied or Unknown outcomes; no automatic retries |
 | `create_notifier()` | Async factory — returns `DbusNotifier` or `NullNotifier` |
 | `DbusNotifier` | Real D-Bus client via `dbus-fast` |
 | `NullNotifier` | No-op fallback (all methods return immediately) |
@@ -197,5 +199,6 @@ terok-clearance-hub clearance               # interactive terminal UI
 
 ## Next steps
 
+- [Reusable approval inbox](developer.md#reusable-approval-inbox) — library adapters and current limits
 - [Contributing](developer.md) — development setup and conventions
 - [API Reference](reference/) — full module documentation

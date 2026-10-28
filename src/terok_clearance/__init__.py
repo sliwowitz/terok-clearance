@@ -1,19 +1,21 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Clearance hub + desktop notification library for terok.
+"""Approval inbox, Shield hub and operator notification library.
 
 The operator-UI plane for terok-shield: turns shield's blocked-
 connection events into Allow/Deny prompts and routes the operator's
-verdict back to shield for enforcement.  Two axes of pluggability
+verdict back to shield for enforcement. These boundaries of pluggability
 apply:
 
-* **Producer (event source) — closed.**  Shield is the only
-  producer.  The wire vocabulary (``shield_up``, ``connection_blocked``,
-  …) names shield's state machine, and the verdict path execs
-  ``terok-shield allow|deny``.  A non-shield "clearance" wouldn't
-  work end-to-end; the package is shield's UI plane, not a generic
-  firewall console.
+* **Approval core — reusable.** [`ApprovalInbox`][terok_clearance.ApprovalInbox]
+  holds immutable subjects supplied by a trusted adapter, claims decisions
+  once, and exposes complete current-state snapshots. Each application owns
+  an independent inbox and effect callback; it needs neither Shield nor D-Bus.
+* **Shield transport — specialized.** The existing hub's wire vocabulary
+  (``shield_up``, ``connection_blocked``, …) and verdict helper remain
+  Shield-specific. Other applications use the inbox library, not this hub's
+  sockets or running instances.
 * **Operator UI (consumer) — open.**  Anything that subscribes to
   the hub's varlink stream and implements the
   [`Notifier`][terok_clearance.notifications.protocol.Notifier] protocol on
@@ -55,6 +57,14 @@ from typing import TYPE_CHECKING
 # ``terok_util`` (``COMMANDS``) stay off the import path until the
 # matching symbol is first touched.
 _LAZY = {
+    "ApprovalConflict": "terok_clearance.domain.approvals",
+    "ApprovalInbox": "terok_clearance.domain.approvals",
+    "ApprovalRefused": "terok_clearance.domain.approvals",
+    "ApprovalRequest": "terok_clearance.domain.approvals",
+    "ApprovalSnapshot": "terok_clearance.domain.approvals",
+    "ApprovalState": "terok_clearance.domain.approvals",
+    "DecisionOutcome": "terok_clearance.domain.approvals",
+    "InboxFull": "terok_clearance.domain.approvals",
     "ALL_NOTIFY_CATEGORIES": "terok_clearance.client.subscriber",
     "NOTIFY_BLOCKED": "terok_clearance.client.subscriber",
     "NOTIFY_VERDICT": "terok_clearance.client.subscriber",
@@ -78,6 +88,12 @@ _LAZY = {
 
 __all__ = [
     "ALL_NOTIFY_CATEGORIES",
+    "ApprovalConflict",
+    "ApprovalInbox",
+    "ApprovalRefused",
+    "ApprovalRequest",
+    "ApprovalSnapshot",
+    "ApprovalState",
     "COMMANDS",
     "CallbackNotifier",
     "ClearanceClient",
@@ -85,7 +101,9 @@ __all__ = [
     "container_mutes",
     "ClearanceEvent",
     "ClearanceHub",
+    "DecisionOutcome",
     "EventSubscriber",
+    "InboxFull",
     "MultiSocketSubscriber",
     "NOTIFY_BLOCKED",
     "NOTIFY_VERDICT",
@@ -132,6 +150,16 @@ if TYPE_CHECKING:  # keep IDEs and mypy seeing the full public surface
     )
     from terok_clearance.commands import COMMANDS
     from terok_clearance.config_schema import RawClearanceSection
+    from terok_clearance.domain.approvals import (
+        ApprovalConflict,
+        ApprovalInbox,
+        ApprovalRefused,
+        ApprovalRequest,
+        ApprovalSnapshot,
+        ApprovalState,
+        DecisionOutcome,
+        InboxFull,
+    )
     from terok_clearance.domain.events import ClearanceEvent
     from terok_clearance.domain.verdict_ttl import parse_verdict_ttl
     from terok_clearance.hub.server import ClearanceHub

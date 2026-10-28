@@ -28,14 +28,20 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
-from enum import Enum, auto
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from asyncvarlink import VarlinkInterfaceRegistry, VarlinkUnixServer, create_unix_server
 from asyncvarlink.serviceinterface import VarlinkServiceInterface
 
-from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent, Dossier
+from terok_clearance.domain.approvals import (
+    ApprovalInbox,
+    ApprovalRefused,
+    ApprovalState,
+    DecisionOutcome,
+    InboxFull,
+)
+from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent, Dossier, VerdictAction
 from terok_clearance.domain.verdict_ttl import DEFAULT_VERDICT_TTL, parse_verdict_ttl
 from terok_clearance.hub.ingester import EventIngester
 from terok_clearance.verdict.client import VerdictClient
@@ -83,27 +89,43 @@ _SHORT_ID_RE = re.compile(r"[0-9a-fA-F]{12}")
 _VERDICT_REASON_MAX_LEN = 512
 
 
-class _VerdictPhase(Enum):
-    """An authorization is claimable only before its first dispatch."""
-
-    PENDING = auto()
-    APPLYING = auto()
-    UNKNOWN = auto()
-    APPLIED = auto()
-
-
 @dataclass(frozen=True)
-class _VerdictRecord:
-    """Immutable grant terms and deadline travel with their decision state."""
+class _ShieldSubject:
+    """Bind the effective grant; packet details describe, but do not narrow, it."""
 
     container: str
     dest: str
-    deadline: float | None
-    phase: _VerdictPhase = _VerdictPhase.PENDING
+    address: str = field(default="", compare=False)
+    port: int = field(default=0, compare=False)
+    proto: int = field(default=0, compare=False)
+    domain: str = field(default="", compare=False)
+    dossier: tuple[tuple[str, str], ...] = field(default=(), compare=False)
 
-    def expired(self, now: float) -> bool:
-        """The deadline limits admission, not a dispatched side effect's lifetime."""
-        return self.deadline is not None and now >= self.deadline
+    @classmethod
+    def from_event(cls, event: ClearanceEvent) -> _ShieldSubject:
+        """Detach mutable wire metadata from the authoritative request."""
+        return cls(
+            event.container,
+            event.domain or event.dest,
+            event.dest,
+            event.port,
+            event.proto,
+            event.domain,
+            tuple(event.dossier.items()),
+        )
+
+    def event(self, request_id: str) -> ClearanceEvent:
+        """Project the canonical request for existing event-stream consumers."""
+        return ClearanceEvent(
+            type="connection_blocked",
+            container=self.container,
+            request_id=request_id,
+            dest=self.address,
+            port=self.port,
+            proto=self.proto,
+            domain=self.domain,
+            dossier=dict(self.dossier),
+        )
 
 
 def _read_verdict_ttl_from_config() -> float | None:
@@ -178,8 +200,8 @@ class ClearanceHub:
       puts a [`ClearanceEvent`][terok_clearance.ClearanceEvent] on each one every time the reader
       ingester delivers an event.  Slow clients see their oldest events
       dropped; fast clients aren't affected.
-    * ``_live_verdicts`` — immutable request bindings, deadlines and
-      decision phases. Only pending, unexpired records authorize dispatch.
+    * ``_inbox`` — immutable request bindings, deadlines and decision
+      phases. Only pending, unexpired records authorize dispatch.
     * ``_muted`` — the containers whose prompts are dropped, seeded from
       the launch default and changed by ``SetMute``.
     * An [`EventIngester`][terok_clearance.hub.ingester.EventIngester] bound to the canonical reader socket.
@@ -291,7 +313,7 @@ class ClearanceHub:
         self._verdict_ttl: float | None = ttl
 
         self._subscribers: set[asyncio.Queue[ClearanceEvent]] = set()
-        self._live_verdicts: dict[str, _VerdictRecord] = {}
+        self._inbox = ApprovalInbox(self._dispatch_verdict, clock=lambda: time.monotonic())
         self._stopping = False
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -399,7 +421,7 @@ class ClearanceHub:
     async def stop(self) -> None:
         """Close the varlink server + ingester; drain subscriber queues."""
         self._stopping = True
-        self._live_verdicts.clear()
+        self._inbox.invalidate(request.request_id for request in self._inbox.snapshot().requests)
         if self._varlink_server is not None:
             # ``close()`` on its own only stops accepting new connections;
             # existing subscribers would sit forever in ``queue.get()`` and
@@ -467,10 +489,10 @@ class ClearanceHub:
             # not sit in the map waiting for an answer that cannot come.
             _log.debug("muted: dropping prompt for %s → %s", event.container, event.dest)
             return
-        if self._update_live_verdicts(event):
-            self._fan_out(event)
+        if canonical := self._update_live_verdicts(event):
+            self._fan_out(canonical)
 
-    def _update_live_verdicts(self, event: ClearanceEvent) -> bool:
+    def _update_live_verdicts(self, event: ClearanceEvent) -> ClearanceEvent | None:
         """Maintain the authz-binding map in lockstep with the event stream.
 
         The bound ``dest`` is the "target" shield will actually operate
@@ -481,31 +503,42 @@ class ClearanceHub:
         pointless translation pass on every verdict.
         """
         if self._stopping:
-            return False
+            return None
         if event.type == "connection_blocked" and event.request_id:
-            dest = event.domain or event.dest
-            if previous := self._live_verdicts.get(event.request_id):
-                if (previous.container, previous.dest) != (event.container, dest):
+            subject = _ShieldSubject.from_event(event)
+            if previous := self._inbox.get(event.request_id):
+                if previous.subject != subject:
                     _log.warning("rejecting changed grant terms for request %s", event.request_id)
-                return False
-            self._live_verdicts[event.request_id] = _VerdictRecord(
-                container=event.container,
-                dest=dest,
-                deadline=(
-                    time.monotonic() + self._verdict_ttl if self._verdict_ttl is not None else None
-                ),
-            )
+                return None
+            now = time.monotonic()
+            # Keep one actionable row per effective grant, not one per packet.
+            # The first ID and deadline stay authoritative for every observer.
+            for pending in self._inbox.snapshot().requests:
+                if (
+                    pending.state is ApprovalState.PENDING
+                    and pending.subject == subject
+                    and (pending.deadline is None or pending.deadline > now)
+                ):
+                    return pending.subject.event(pending.request_id)
+            self._cleanup_stale_verdicts()
+            try:
+                self._inbox.offer(
+                    event.request_id,
+                    subject,
+                    deadline=now + self._verdict_ttl if self._verdict_ttl is not None else None,
+                )
+            except InboxFull:
+                _log.warning("approval inbox full; dropping request %s", event.request_id)
+                return None
         elif event.type in {"shield_down", "shield_disengaged", "container_exited"}:
-            stale = [
-                rid
-                for rid, record in self._live_verdicts.items()
-                if record.container == event.container
-            ]
-            for rid in stale:
-                self._live_verdicts.pop(rid, None)
+            self._inbox.invalidate(
+                request.request_id
+                for request in self._inbox.snapshot().requests
+                if request.subject.container == event.container
+            )
             if event.type == "container_exited":
                 self._muted.discard(event.container)
-        return True
+        return event
 
     def _cleanup_stale_verdicts(self) -> int:
         """Expire pending and confirmed records past their admission deadline.
@@ -516,22 +549,14 @@ class ClearanceHub:
         """
         if self._verdict_ttl is None:
             return 0
-        now = time.monotonic()
-        stale = [
-            rid
-            for rid, record in self._live_verdicts.items()
-            if record.phase in {_VerdictPhase.PENDING, _VerdictPhase.APPLIED}
-            and record.expired(now)
-        ]
-        for rid in stale:
-            self._live_verdicts.pop(rid, None)
-        if stale:
+        removed = self._inbox.expire()
+        if removed:
             _log.info(
                 "expired %d stale pending-verdict entries (ttl=%gs)",
-                len(stale),
+                removed,
                 self._verdict_ttl,
             )
-        return len(stale)
+        return removed
 
     async def _cleanup_loop(self) -> None:
         """Periodically expire stale pending-verdict entries.
@@ -591,6 +616,13 @@ class ClearanceHub:
         finally:
             self._subscribers.discard(queue)
 
+    async def _dispatch_verdict(
+        self, subject: _ShieldSubject, action: VerdictAction
+    ) -> DecisionOutcome:
+        """Execute the already-claimed Shield grant through its trusted helper."""
+        ok, detail = await self._verdict_client.apply(subject.container, subject.dest, action)
+        return DecisionOutcome(ok, detail)
+
     async def _apply_verdict(self, container: str, request_id: str, dest: str, action: str) -> bool:
         """Validate the triple, shell out to ``terok-shield``, emit VerdictApplied.
 
@@ -607,14 +639,14 @@ class ClearanceHub:
         """
         if action not in VERDICT_ACTIONS:
             raise InvalidAction(action=action)
-        live = self._live_verdicts.get(request_id)
+        live = self._inbox.get(request_id)
         if (
             live is None
-            or live.phase is not _VerdictPhase.PENDING
-            or live.expired(time.monotonic())
+            or live.state is not ApprovalState.PENDING
+            or (live.deadline is not None and live.deadline <= time.monotonic())
         ):
             raise UnknownRequest(request_id=request_id)
-        expected_container, expected_dest = live.container, live.dest
+        expected_container, expected_dest = live.subject.container, live.subject.dest
         if expected_container != container or expected_dest != dest:
             raise VerdictTupleMismatch(
                 expected_container=expected_container,
@@ -623,36 +655,31 @@ class ClearanceHub:
                 got_dest=dest,
             )
 
-        claim = replace(live, phase=_VerdictPhase.APPLYING)
-        self._live_verdicts[request_id] = claim
-        ok = False
-        stderr_snippet = "Verdict dispatch cancelled; outcome unknown"
         try:
-            ok, stderr_snippet = await self._verdict_client.apply(container, dest, action)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            _log.exception("verdict outcome is unknown for request %s", request_id)
-            stderr_snippet = str(exc)
+            outcome = await self._inbox.decide(request_id, action, revision=live.revision)
+        except ApprovalRefused as exc:
+            raise UnknownRequest(request_id=request_id) from exc
         finally:
-            if self._live_verdicts.get(request_id) is claim:
-                self._live_verdicts[request_id] = replace(
-                    claim, phase=_VerdictPhase.APPLIED if ok else _VerdictPhase.UNKNOWN
-                )
+            current = self._inbox.get(request_id)
+            if (
+                current is not None
+                and current.revision == live.revision
+                and current.state in {ApprovalState.APPLIED, ApprovalState.UNKNOWN}
+            ):
                 self._fan_out(
                     ClearanceEvent(
                         type="verdict_applied",
                         container=container,
                         request_id=request_id,
                         action=action,
-                        ok=ok,
+                        ok=current.state is ApprovalState.APPLIED,
                         reason=""
-                        if ok
-                        else sanitize(stderr_snippet, max_len=_VERDICT_REASON_MAX_LEN),
+                        if current.state is ApprovalState.APPLIED
+                        else sanitize(current.detail, max_len=_VERDICT_REASON_MAX_LEN),
                     )
                 )
-        if not ok:
-            raise ShieldCliFailed(action=action, stderr=stderr_snippet)
+        if not outcome.ok:
+            raise ShieldCliFailed(action=action, stderr=outcome.detail)
         return True
 
     # ── mute state ─────────────────────────────────────────────────────

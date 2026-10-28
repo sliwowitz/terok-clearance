@@ -16,8 +16,9 @@ import pytest
 
 import terok_clearance.hub.server as hub_module
 import terok_clearance.verdict.client as verdict_module
+from terok_clearance.domain.approvals import ApprovalState
 from terok_clearance.domain.events import ClearanceEvent
-from terok_clearance.hub.server import ClearanceHub, _VerdictPhase
+from terok_clearance.hub.server import ClearanceHub
 from terok_clearance.verdict.client import VerdictClient
 from terok_clearance.wire.errors import ShieldCliFailed, UnknownRequest
 
@@ -141,14 +142,14 @@ async def test_old_completion_cannot_overwrite_new_binding(hub: ClearanceHub, ok
     async with _dispatch(hub, ok=ok) as (task, release):
         hub._update_live_verdicts(ClearanceEvent(type="container_exited", container=CONTAINER))
         _observe(hub, DOMAIN_ALT)
-        replacement = hub._live_verdicts[REQUEST_ID]
+        replacement = hub._inbox.get(REQUEST_ID)
         release.set()
         if ok:
             assert await task is True
         else:
             with pytest.raises(ShieldCliFailed):
                 await task
-        assert hub._live_verdicts[REQUEST_ID] is replacement
+        assert hub._inbox.get(REQUEST_ID) is replacement
 
 
 @pytest.mark.asyncio
@@ -159,7 +160,7 @@ async def test_cancellation_consumes_claim_as_unknown(hub: ClearanceHub) -> None
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert hub._live_verdicts[REQUEST_ID].phase is _VerdictPhase.UNKNOWN
+    assert hub._inbox.get(REQUEST_ID).state is ApprovalState.UNKNOWN
     assert hub._fan_out.call_args.args[0].ok is False
     with pytest.raises(UnknownRequest):
         await hub._apply_verdict(CONTAINER, REQUEST_ID, DOMAIN, "allow")
@@ -172,7 +173,7 @@ async def test_exception_consumes_claim_as_unknown(hub: ClearanceHub) -> None:
     hub._verdict_client.apply.side_effect = RuntimeError("reply lost")
     with pytest.raises(ShieldCliFailed):
         await hub._apply_verdict(CONTAINER, REQUEST_ID, DOMAIN, "allow")
-    assert hub._live_verdicts[REQUEST_ID].phase is _VerdictPhase.UNKNOWN
+    assert hub._inbox.get(REQUEST_ID).state is ApprovalState.UNKNOWN
 
 
 @pytest.mark.asyncio
@@ -183,12 +184,12 @@ async def test_expiry_keeps_in_flight_and_unknown_outcome(
     async with _dispatch(hub) as (task, release):
         clock.now = VERDICT_TTL
         assert hub._cleanup_stale_verdicts() == 0
-        assert hub._live_verdicts[REQUEST_ID].phase is _VerdictPhase.APPLYING
+        assert hub._inbox.get(REQUEST_ID).state is ApprovalState.APPLYING
         release.set()
         with pytest.raises(ShieldCliFailed):
             await task
     assert hub._cleanup_stale_verdicts() == 0
-    assert hub._live_verdicts[REQUEST_ID].phase is _VerdictPhase.UNKNOWN
+    assert hub._inbox.get(REQUEST_ID).state is ApprovalState.UNKNOWN
 
 
 @pytest.mark.parametrize("dest", [DOMAIN, DOMAIN_ALT])
@@ -196,10 +197,10 @@ def test_duplicate_observation_cannot_refresh_binding(
     hub: ClearanceHub, clock: SimpleNamespace, dest: str
 ) -> None:
     """The first immutable binding owns the deadline and requested target."""
-    original = hub._live_verdicts[REQUEST_ID]
+    original = hub._inbox.get(REQUEST_ID)
     clock.now = VERDICT_TTL - 1.0
     _observe(hub, dest)
-    assert hub._live_verdicts[REQUEST_ID] is original
+    assert hub._inbox.get(REQUEST_ID) is original
 
 
 @pytest.mark.asyncio
@@ -217,7 +218,7 @@ async def test_stopping_hub_rejects_reader_ingestion(hub: ClearanceHub) -> None:
             "proto": 6,
         }
     )
-    assert not hub._live_verdicts
+    assert not hub._inbox.snapshot().requests
     hub._fan_out.assert_not_called()
 
 
