@@ -176,7 +176,7 @@ class TestVerdictApplied:
     async def test_failure_renders_security_alert(
         self, subscriber: EventSubscriber, mock_notifier: AsyncMock
     ) -> None:
-        """ok=false flips to critical hints + 'failed' verb."""
+        """An unconfirmed verdict remains visible, without suggesting a safe retry."""
         await subscriber._on_event(_blocked())
         mock_notifier.notify.reset_mock()
         await subscriber._on_event(
@@ -189,8 +189,12 @@ class TestVerdictApplied:
             )
         )
         call = mock_notifier.notify.await_args
-        assert call.args[0] == f"Allow failed: {DOMAIN}"
-        assert call.kwargs["hints"] is _HINT_SECURITY_ALERT
+        assert call.args[0] == f"Unknown: {DOMAIN}"
+        assert call.kwargs["hints"] is _HINT_BLOCK_PENDING
+        assert call.kwargs["timeout_ms"] == 0
+        assert call.kwargs["state"] == "unknown"
+        assert not call.kwargs.get("actions")
+        assert subscriber._pending[f"{CONTAINER}:1"].state == "unknown"
 
     @staticmethod
     async def _resolve(
@@ -220,17 +224,20 @@ class TestVerdictApplied:
 
         body = await self._resolve(subscriber, mock_notifier, ok=False, reason=reason)
 
-        assert body.splitlines() == [_identity_line({}, CONTAINER), reason]
+        assert body.splitlines()[0] == _identity_line({}, CONTAINER)
+        assert body.splitlines()[-1] == reason
+        assert "access may have changed" in body
         assert TIER_REFUSAL_ADVICE in body
 
     @pytest.mark.asyncio
-    async def test_failure_without_a_reason_keeps_the_identity_body(
+    async def test_failure_without_a_reason_still_warns_of_uncertainty(
         self, subscriber: EventSubscriber, mock_notifier: AsyncMock
     ) -> None:
-        """A hub that predates ``reason`` still yields the familiar one-line body."""
+        """A missing diagnostic must not turn uncertainty into a silent failure."""
         body = await self._resolve(subscriber, mock_notifier, ok=False, reason="")
 
-        assert body == _identity_line({}, CONTAINER)
+        assert body.startswith(_identity_line({}, CONTAINER))
+        assert "access may have changed" in body
 
     @pytest.mark.asyncio
     async def test_success_shows_no_reason(

@@ -13,8 +13,9 @@ out-of-band); the hub itself speaks plain unix-socket varlink.
 Authorisation is structural: the socket is mode 0600 (same-UID only),
 and every ``Verdict`` call must cite a ``(container, request_id, dest)``
 triple the hub actually emitted via ``connection_blocked``.  The
-triple is recorded at emit time and dropped on verdict or lifecycle
-change; anything that doesn't match is a [`UnknownRequest`][terok_clearance.hub.server.UnknownRequest] or
+triple is recorded at emit time and claimable once before its deadline.
+Lifecycle changes invalidate it; anything that doesn't match is an
+[`UnknownRequest`][terok_clearance.hub.server.UnknownRequest] or
 [`VerdictTupleMismatch`][terok_clearance.hub.server.VerdictTupleMismatch] refusal.
 """
 
@@ -27,6 +28,8 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from enum import Enum, auto
 from pathlib import Path
 
 from asyncvarlink import VarlinkInterfaceRegistry, VarlinkUnixServer, create_unix_server
@@ -78,6 +81,29 @@ _SHORT_ID_RE = re.compile(r"[0-9a-fA-F]{12}")
 #: shield.override ..."), and the default wire cap of 256 would cut that
 #: end off a long host name.
 _VERDICT_REASON_MAX_LEN = 512
+
+
+class _VerdictPhase(Enum):
+    """An authorization is claimable only before its first dispatch."""
+
+    PENDING = auto()
+    APPLYING = auto()
+    UNKNOWN = auto()
+    APPLIED = auto()
+
+
+@dataclass(frozen=True)
+class _VerdictRecord:
+    """Immutable grant terms and deadline travel with their decision state."""
+
+    container: str
+    dest: str
+    deadline: float | None
+    phase: _VerdictPhase = _VerdictPhase.PENDING
+
+    def expired(self, now: float) -> bool:
+        """The deadline limits admission, not a dispatched side effect's lifetime."""
+        return self.deadline is not None and now >= self.deadline
 
 
 def _read_verdict_ttl_from_config() -> float | None:
@@ -152,8 +178,8 @@ class ClearanceHub:
       puts a [`ClearanceEvent`][terok_clearance.ClearanceEvent] on each one every time the reader
       ingester delivers an event.  Slow clients see their oldest events
       dropped; fast clients aren't affected.
-    * ``_live_verdicts`` — the ``request_id → (container, dest)`` map
-      the ``Verdict`` method checks for the authz binding.
+    * ``_live_verdicts`` — immutable request bindings, deadlines and
+      decision phases. Only pending, unexpired records authorize dispatch.
     * ``_muted`` — the containers whose prompts are dropped, seeded from
       the launch default and changed by ``SetMute``.
     * An [`EventIngester`][terok_clearance.hub.ingester.EventIngester] bound to the canonical reader socket.
@@ -200,9 +226,10 @@ class ClearanceHub:
         expiry (backward-compatible).  When not passed explicitly, the
         value is read from the ``clearance.verdict_ttl`` key in the
         layered terok config (``~/.config/terok/config.yml``); absent
-        falls back to a 24-hour default so long-running containers
-        don't accumulate unbounded state.  Pass ``verdict_ttl=None``
+        falls back to a 24-hour default. Pass ``verdict_ttl=None``
         explicitly to disable expiry regardless of the config file.
+        Unknown outcomes remain until a lifecycle event or hub shutdown;
+        expiry never turns an uncertain effect into a fresh authorization.
 
         Config file example::
 
@@ -264,12 +291,8 @@ class ClearanceHub:
         self._verdict_ttl: float | None = ttl
 
         self._subscribers: set[asyncio.Queue[ClearanceEvent]] = set()
-        # request_id → (container, dest) the hub emitted in the matching
-        # ConnectionBlocked; Verdict calls must cite a triple that matches.
-        self._live_verdicts: dict[str, tuple[str, str]] = {}
-        # request_id → monotonic timestamp when the entry was recorded;
-        # used by the background cleanup to expire stale entries.
-        self._live_verdicts_ts: dict[str, float] = {}
+        self._live_verdicts: dict[str, _VerdictRecord] = {}
+        self._stopping = False
         self._cleanup_task: asyncio.Task[None] | None = None
 
         for parameter, keys in (("aliases", aliases), ("muted", muted)):
@@ -320,6 +343,7 @@ class ClearanceHub:
         propagates so a half-started hub doesn't leak a live
         reader-side socket on systemd restart paths.
         """
+        self._stopping = False
         self._ingester = EventIngester(
             socket_path=self._reader_socket or _default_reader_socket(),
             on_event=self._relay_reader_event,
@@ -363,7 +387,7 @@ class ClearanceHub:
             raise
         # Start the background cleanup task for stale verdict entries.
         # Only runs when a TTL is configured; otherwise entries live until
-        # a verdict or lifecycle event removes them (backward-compatible).
+        # a lifecycle event or hub shutdown removes them.
         if self._verdict_ttl is not None:
             self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         _log.info(
@@ -374,6 +398,8 @@ class ClearanceHub:
 
     async def stop(self) -> None:
         """Close the varlink server + ingester; drain subscriber queues."""
+        self._stopping = True
+        self._live_verdicts.clear()
         if self._varlink_server is not None:
             # ``close()`` on its own only stops accepting new connections;
             # existing subscribers would sit forever in ``queue.get()`` and
@@ -403,22 +429,19 @@ class ClearanceHub:
                 await self._cleanup_task
             self._cleanup_task = None
         self._subscribers.clear()
-        self._live_verdicts.clear()
-        self._live_verdicts_ts.clear()
 
     # ── reader ingestion ───────────────────────────────────────────────
 
     async def _relay_reader_event(self, raw: dict) -> None:  # NOSONAR S7503
         """Translate one ingester dict → a [`ClearanceEvent`][terok_clearance.ClearanceEvent] + fan it out.
 
-        Records the authz binding on ``connection_blocked`` events and
-        releases it on ``verdict_applied`` / lifecycle changes, so the
-        ``Verdict`` method can pass or refuse without re-consulting the
-        reader.  Malformed events are logged and dropped — one bad line
-        from a rogue reader mustn't kill the ingester.  A hub built for one
-        container stamps each event with that container's key first, so the
-        bindings, the mute set and every subscriber see a single identity.
+        Records each authz binding once and invalidates it on lifecycle
+        changes. Repeated observations cannot refresh its deadline or
+        reopen a consumed authorization. Malformed events are logged and dropped — one bad line
+        from a rogue reader mustn't kill the ingester.
         """
+        if self._stopping:
+            return
         raw_type = raw.get("type", "")
         # Only the ``pending → connection_blocked`` renaming differs;
         # every other reader type flows through with the same name.
@@ -444,10 +467,10 @@ class ClearanceHub:
             # not sit in the map waiting for an answer that cannot come.
             _log.debug("muted: dropping prompt for %s → %s", event.container, event.dest)
             return
-        self._update_live_verdicts(event)
-        self._fan_out(event)
+        if self._update_live_verdicts(event):
+            self._fan_out(event)
 
-    def _update_live_verdicts(self, event: ClearanceEvent) -> None:
+    def _update_live_verdicts(self, event: ClearanceEvent) -> bool:
         """Maintain the authz-binding map in lockstep with the event stream.
 
         The bound ``dest`` is the "target" shield will actually operate
@@ -457,37 +480,51 @@ class ClearanceHub:
         ``Verdict.dest``; binding on anything else would force a
         pointless translation pass on every verdict.
         """
+        if self._stopping:
+            return False
         if event.type == "connection_blocked" and event.request_id:
-            self._live_verdicts[event.request_id] = (
-                event.container,
-                event.domain or event.dest,
+            dest = event.domain or event.dest
+            if previous := self._live_verdicts.get(event.request_id):
+                if (previous.container, previous.dest) != (event.container, dest):
+                    _log.warning("rejecting changed grant terms for request %s", event.request_id)
+                return False
+            self._live_verdicts[event.request_id] = _VerdictRecord(
+                container=event.container,
+                dest=dest,
+                deadline=(
+                    time.monotonic() + self._verdict_ttl if self._verdict_ttl is not None else None
+                ),
             )
-            self._live_verdicts_ts[event.request_id] = time.monotonic()
         elif event.type in {"shield_down", "shield_disengaged", "container_exited"}:
             stale = [
                 rid
-                for rid, (container, _) in self._live_verdicts.items()
-                if container == event.container
+                for rid, record in self._live_verdicts.items()
+                if record.container == event.container
             ]
             for rid in stale:
                 self._live_verdicts.pop(rid, None)
-                self._live_verdicts_ts.pop(rid, None)
             if event.type == "container_exited":
                 self._muted.discard(event.container)
+        return True
 
     def _cleanup_stale_verdicts(self) -> int:
-        """Expire pending-verdict entries older than the configured TTL.
+        """Expire pending and confirmed records past their admission deadline.
 
         Returns the number of entries removed.  No-op when expiry is
-        disabled (``verdict_ttl is None``).
+        disabled (``verdict_ttl is None``). Applying and unknown decisions
+        remain: expiry is not cancellation or evidence of non-application.
         """
         if self._verdict_ttl is None:
             return 0
         now = time.monotonic()
-        stale = [rid for rid, ts in self._live_verdicts_ts.items() if now - ts > self._verdict_ttl]
+        stale = [
+            rid
+            for rid, record in self._live_verdicts.items()
+            if record.phase in {_VerdictPhase.PENDING, _VerdictPhase.APPLIED}
+            and record.expired(now)
+        ]
         for rid in stale:
             self._live_verdicts.pop(rid, None)
-            self._live_verdicts_ts.pop(rid, None)
         if stale:
             _log.info(
                 "expired %d stale pending-verdict entries (ttl=%gs)",
@@ -563,31 +600,22 @@ class ClearanceHub:
         invocation itself succeeded.  The ``verdict_applied`` event
         emitted on the shared fan-out carries the same ``ok`` value so
         every subscriber (including the one that called us) sees the
-        same outcome.
-
-        On failure the event also carries shield's stderr, sanitised, as
-        ``reason``.  The ``ShieldCliFailed`` raised here reaches only the
-        caller, and the popups are drawn from the event, not from the
-        caller's reply.  Without ``reason`` on the event, an operator
-        whose Allow was refused by the security tier would see "Allow
-        failed" with no explanation.  Shield's own refusal line says the
-        way through is an override, and ``reason`` is how that line
-        reaches the popup.
+        same outcome. ``ok=False`` includes lost replies and partial
+        mutations, so it means Unknown, never proof of non-application.
+        The claim is consumed before dispatch and cannot be restored by
+        late failure, cancellation or lifecycle invalidation.
         """
         if action not in VERDICT_ACTIONS:
             raise InvalidAction(action=action)
-        live = self._live_verdicts.pop(request_id, None)
-        ts = self._live_verdicts_ts.pop(request_id, None)
-        if live is None:
+        live = self._live_verdicts.get(request_id)
+        if (
+            live is None
+            or live.phase is not _VerdictPhase.PENDING
+            or live.expired(time.monotonic())
+        ):
             raise UnknownRequest(request_id=request_id)
-        expected_container, expected_dest = live
+        expected_container, expected_dest = live.container, live.dest
         if expected_container != container or expected_dest != dest:
-            # Put it back — a later legitimate verdict on the same request
-            # should still be accepted, so this call's mismatch mustn't
-            # consume the entry.
-            self._live_verdicts[request_id] = live
-            if ts is not None:
-                self._live_verdicts_ts[request_id] = ts
             raise VerdictTupleMismatch(
                 expected_container=expected_container,
                 expected_dest=expected_dest,
@@ -595,29 +623,34 @@ class ClearanceHub:
                 got_dest=dest,
             )
 
-        ok, stderr_snippet = await self._verdict_client.apply(container, dest, action)
-        if not ok:
-            # Restore the authz binding so a retry can reach shield — a
-            # spawn / timeout / non-zero exit is transient and the next
-            # ``Verdict`` on the same ``request_id`` should still land on
-            # the same ``(container, dest)`` pair.
-            self._live_verdicts[request_id] = live
-            if ts is not None:
-                self._live_verdicts_ts[request_id] = ts
-        # Republish the outcome on the event stream so every subscriber
-        # (not just this caller) can flip its notification state — and,
-        # on failure, say why.  Everything on the event stream passes through
-        # the wire sanitiser, and shield's stderr gets the same treatment.
-        self._fan_out(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=container,
-                request_id=request_id,
-                action=action,
-                ok=ok,
-                reason="" if ok else sanitize(stderr_snippet, max_len=_VERDICT_REASON_MAX_LEN),
-            )
-        )
+        claim = replace(live, phase=_VerdictPhase.APPLYING)
+        self._live_verdicts[request_id] = claim
+        ok = False
+        stderr_snippet = "Verdict dispatch cancelled; outcome unknown"
+        try:
+            ok, stderr_snippet = await self._verdict_client.apply(container, dest, action)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.exception("verdict outcome is unknown for request %s", request_id)
+            stderr_snippet = str(exc)
+        finally:
+            if self._live_verdicts.get(request_id) is claim:
+                self._live_verdicts[request_id] = replace(
+                    claim, phase=_VerdictPhase.APPLIED if ok else _VerdictPhase.UNKNOWN
+                )
+                self._fan_out(
+                    ClearanceEvent(
+                        type="verdict_applied",
+                        container=container,
+                        request_id=request_id,
+                        action=action,
+                        ok=ok,
+                        reason=""
+                        if ok
+                        else sanitize(stderr_snippet, max_len=_VERDICT_REASON_MAX_LEN),
+                    )
+                )
         if not ok:
             raise ShieldCliFailed(action=action, stderr=stderr_snippet)
         return True

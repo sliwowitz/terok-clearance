@@ -53,6 +53,7 @@ class Notification:
     project: str = ""
     task_id: str = ""
     task_name: str = ""
+    state: str = ""
 
 
 class CallbackNotifier:
@@ -62,6 +63,7 @@ class CallbackNotifier:
         on_notify: Called for every ``notify()`` with a [`Notification`][terok_clearance.notifications.callback.Notification].
             Receives new notifications (``replaces_id == 0``) and in-place
             updates (``replaces_id > 0``, e.g. verdict results).
+        on_close: Called with the notification ID when a tracked prompt closes.
         on_container_started: Called for every ``ContainerStarted`` signal
             with the short container ID.  Optional — consumers that don't
             care about container lifecycle skip the parameter.
@@ -81,6 +83,7 @@ class CallbackNotifier:
         self,
         on_notify: Callable[[Notification], None] | None = None,
         *,
+        on_close: Callable[[int], None] | None = None,
         on_container_started: Callable[[str], None] | None = None,
         on_container_exited: Callable[[str, str], None] | None = None,
         on_shield_up: Callable[[str], None] | None = None,
@@ -89,6 +92,7 @@ class CallbackNotifier:
     ) -> None:
         """Bind optional notify and lifecycle callbacks."""
         self._on_notify = on_notify
+        self._on_close = on_close
         self._on_container_started = on_container_started
         self._on_container_exited = on_container_exited
         self._on_shield_up = on_shield_up
@@ -112,6 +116,7 @@ class CallbackNotifier:
         project: str = "",
         task_id: str = "",
         task_name: str = "",
+        state: str = "",
     ) -> int:
         """Record the notification and invoke the ``on_notify`` hook.
 
@@ -120,6 +125,7 @@ class CallbackNotifier:
         nid = replaces_id if replaces_id else self._next_id
         if not replaces_id:
             self._next_id += 1
+        self._callbacks.pop(nid, None)
         notification = Notification(
             nid=nid,
             summary=summary,
@@ -132,6 +138,7 @@ class CallbackNotifier:
             project=project,
             task_id=task_id,
             task_name=task_name,
+            state=state,
         )
         if self._on_notify:
             self._on_notify(notification)
@@ -146,8 +153,10 @@ class CallbackNotifier:
         self._callbacks[notification_id] = callback
 
     async def close(self, notification_id: int) -> None:
-        """Remove the callback for a closed notification."""
+        """Retire a notification's action and tell the consumer to remove its view."""
         self._callbacks.pop(notification_id, None)
+        if self._on_close:
+            self._on_close(notification_id)
 
     async def disconnect(self) -> None:
         """Release all stored callbacks."""

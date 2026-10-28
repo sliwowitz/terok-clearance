@@ -16,11 +16,12 @@ from terok_clearance.wire.interface import CLEARANCE_INTERFACE_NAME
 
 
 class UnknownRequest(TypedVarlinkErrorReply, interface=CLEARANCE_INTERFACE_NAME, paramprefix=""):
-    """``Verdict`` referenced a ``request_id`` the hub didn't emit.
+    """``Verdict`` referenced no currently claimable request.
 
     Fail-closed for the attacker's dream-up case: a peer connecting to
     the clearance socket synthesises a verdict for a block that was
-    never broadcast.  No binding, no action.
+    never broadcast. Expired, consumed and invalidated requests also
+    refuse dispatch. No live pending binding, no action.
     """
 
     class Parameters:
@@ -60,15 +61,12 @@ class InvalidAction(TypedVarlinkErrorReply, interface=CLEARANCE_INTERFACE_NAME, 
 
 
 class ShieldCliFailed(TypedVarlinkErrorReply, interface=CLEARANCE_INTERFACE_NAME, paramprefix=""):
-    """``terok-shield allow|deny`` exited non-zero or timed out.
+    """The helper did not confirm successful application.
 
-    The operator's click reached the hub, but the firewall did not accept
-    it, so the notification's premise ("you decided X") would be wrong.
-    This error goes back to the ``Verdict`` caller only.  The red "Allow
-    failed" / "Deny failed" popups are drawn from the ``verdict_applied``
-    event the hub fans out to every subscriber.  That event carries the
-    same text, sanitised, as its ``reason``.  ``stderr`` is whatever
-    ``terok-shield`` wrote, capped at 512 bytes by the verdict helper.
+    This includes non-zero exits, timeouts and lost replies. Policy may
+    already have changed: clients must present Unknown, not assert that
+    the firewall rejected the verdict. ``stderr`` carries helper output
+    or a transport diagnostic. The existing wire name is unchanged.
     """
 
     class Parameters:

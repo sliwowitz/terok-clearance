@@ -120,15 +120,18 @@ an allowlist, leave audit on.  terok-shield's harvest reports a task
 with audit disabled as such, not as "nothing harvested", so the gap is
 visible.
 
-## When a verdict fails
+## When a verdict is unconfirmed
 
 When `terok-shield` refuses a verdict, the hub fans the outcome out to
 every subscriber as a `verdict_applied` event with `ok` false.  The event
 also carries shield's stderr, sanitised, in its `reason` field, and the
-popup comes from this event.  The `Verdict` caller's error reply goes to
-that caller only.  The red "Allow failed" or "Deny failed" popup therefore
-shows shield's message under the task line, in the desktop notifier, the
-terminal UI and any `EventSubscriber`-based screen alike.  This matters
+popup comes from this event. The `Verdict` caller's error reply goes to
+that caller only. An unconfirmed reply also covers transport loss and
+partial mutations: it does not prove that access stayed unchanged.
+The persistent, action-free **Unknown** popup retains shield's message
+alongside that warning in the desktop notifier, the terminal UI and any
+`EventSubscriber`-based screen alike. No verdict is automatically retried.
+This matters
 most when the security tier refuses an Allow, for example for a
 vault-relayed provider host.  Shield's message then says the only way
 through is a `shield.override` with a reason and an expiry.

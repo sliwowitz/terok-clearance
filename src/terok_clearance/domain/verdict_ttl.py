@@ -20,9 +20,9 @@ the schema of the varlink stack.
 import re
 
 #: Default pending-verdict TTL: 24 hours.  Long enough for overnight
-#: tasks where the operator reviews in the morning; short enough that
-#: a long-running container doesn't accumulate unbounded state.
-#: ``never`` disables expiry (backward-compatible behaviour).
+#: tasks where the operator reviews in the morning. In-flight and unknown
+#: outcomes are not expired: a deadline cannot undo a dispatched effect.
+#: ``never`` disables expiry.
 DEFAULT_VERDICT_TTL = 24 * 3600.0
 
 _TTL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhd])?$", re.IGNORECASE)

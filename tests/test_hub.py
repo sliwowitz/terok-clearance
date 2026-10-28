@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from terok_clearance.domain.events import ClearanceEvent
-from terok_clearance.hub.server import ClearanceHub, _translate_reader_event
+from terok_clearance.hub.server import ClearanceHub, _translate_reader_event, _VerdictPhase
 from terok_clearance.wire.errors import (
     InvalidAction,
     ShieldCliFailed,
@@ -254,13 +255,15 @@ class TestUpdateLiveVerdicts:
         """Domain beats raw IP — shield dispatches ``allow_domain`` on shape."""
         hub = _hub()
         hub._update_live_verdicts(_blocked())
-        assert hub._live_verdicts[f"{CONTAINER}:1"] == (CONTAINER, DOMAIN)
+        record = hub._live_verdicts[f"{CONTAINER}:1"]
+        assert (record.container, record.dest) == (CONTAINER, DOMAIN)
 
     def test_connection_blocked_falls_back_to_dest_when_no_domain(self) -> None:
         """Readers without dnsmasq resolution pass an empty domain."""
         hub = _hub()
         hub._update_live_verdicts(_blocked(domain=""))
-        assert hub._live_verdicts[f"{CONTAINER}:1"] == (CONTAINER, DEST_IP)
+        record = hub._live_verdicts[f"{CONTAINER}:1"]
+        assert (record.container, record.dest) == (CONTAINER, DEST_IP)
 
     def test_shield_down_purges_bindings_for_container(self) -> None:
         """Bypass means pending blocks are stale; drop them."""
@@ -384,8 +387,7 @@ class TestApplyVerdict:
         ok = await hub._apply_verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow")
 
         assert ok is True
-        # Live binding released on success.
-        assert hub._live_verdicts == {}
+        assert hub._live_verdicts[f"{CONTAINER}:1"].phase is _VerdictPhase.APPLIED
         # Every subscriber sees a verdict_applied event.
         event = q.get_nowait()
         assert event.type == "verdict_applied"
@@ -410,8 +412,8 @@ class TestApplyVerdict:
         assert event.ok is False
 
     @pytest.mark.asyncio
-    async def test_shield_failure_restores_authz_binding(self) -> None:
-        """A transient shield failure must leave the binding intact for retries."""
+    async def test_shield_failure_consumes_authorization(self) -> None:
+        """An unconfirmed effect must not leave a repeatable authorization."""
         hub = _hub()
         hub._update_live_verdicts(_blocked())
         hub._verdict_client.apply = _stub_shield_fail
@@ -420,7 +422,9 @@ class TestApplyVerdict:
         with pytest.raises(ShieldCliFailed):
             await hub._apply_verdict(CONTAINER, request_id, DOMAIN, "allow")
 
-        assert hub._live_verdicts[request_id] == (CONTAINER, DOMAIN)
+        assert hub._live_verdicts[request_id].phase is _VerdictPhase.UNKNOWN
+        with pytest.raises(UnknownRequest):
+            await hub._apply_verdict(CONTAINER, request_id, DOMAIN, "allow")
 
 
 class TestVerdictReason:
@@ -674,7 +678,8 @@ class TestVerdictTtlExpiry:
         assert len(hub._live_verdicts) == 2
 
         # Backdate the first entry
-        hub._live_verdicts_ts[f"{CONTAINER}:1"] = time.monotonic() - 2.0
+        rid = f"{CONTAINER}:1"
+        hub._live_verdicts[rid] = replace(hub._live_verdicts[rid], deadline=time.monotonic() - 2.0)
 
         removed = hub._cleanup_stale_verdicts()
         assert removed == 1
@@ -691,49 +696,44 @@ class TestVerdictTtlExpiry:
 
     def test_cleanup_noop_when_ttl_disabled(self) -> None:
         """Cleanup is a no-op when expiry is disabled."""
-        import time
-
         hub = _hub(verdict_ttl=None)
         hub._update_live_verdicts(_blocked())
-        # Backdate the entry
-        hub._live_verdicts_ts[f"{CONTAINER}:1"] = time.monotonic() - 999999.0
+        assert hub._live_verdicts[f"{CONTAINER}:1"].deadline is None
         removed = hub._cleanup_stale_verdicts()
         assert removed == 0
         assert len(hub._live_verdicts) == 1
 
-    def test_timestamps_removed_on_lifecycle_purge(self) -> None:
-        """Lifecycle events remove both the binding and its timestamp."""
+    def test_record_removed_on_lifecycle_purge(self) -> None:
+        """Lifecycle events remove the complete authorization record."""
         hub = _hub(verdict_ttl=3600.0)
         hub._update_live_verdicts(_blocked(f"{CONTAINER}:1"))
-        assert f"{CONTAINER}:1" in hub._live_verdicts_ts
+        assert hub._live_verdicts[f"{CONTAINER}:1"].deadline is not None
         hub._update_live_verdicts(ClearanceEvent(type="shield_down", container=CONTAINER))
         assert f"{CONTAINER}:1" not in hub._live_verdicts
-        assert f"{CONTAINER}:1" not in hub._live_verdicts_ts
 
-    def test_timestamps_removed_on_verdict(self) -> None:
-        """A successful verdict removes both the binding and its timestamp."""
+    def test_success_retains_consumed_record_until_deadline(self) -> None:
+        """A duplicate observation cannot reuse a completed request."""
         hub = _hub(verdict_ttl=3600.0)
         hub._verdict_client = AsyncMock()
         hub._verdict_client.apply = AsyncMock(return_value=(True, ""))
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        assert rid in hub._live_verdicts_ts
+        deadline = hub._live_verdicts[rid].deadline
 
         asyncio.run(hub._apply_verdict(CONTAINER, rid, DOMAIN, "allow"))
-        assert rid not in hub._live_verdicts
-        assert rid not in hub._live_verdicts_ts
+        assert hub._live_verdicts[rid].phase is _VerdictPhase.APPLIED
+        assert hub._live_verdicts[rid].deadline == deadline
 
-    def test_timestamp_preserved_on_verdict_mismatch(self) -> None:
-        """A mismatched verdict puts the entry back with its timestamp."""
+    def test_record_preserved_on_verdict_mismatch(self) -> None:
+        """A mismatched verdict never claims the authorization."""
         hub = _hub(verdict_ttl=3600.0)
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        original_ts = hub._live_verdicts_ts[rid]
+        original = hub._live_verdicts[rid]
 
         with pytest.raises(VerdictTupleMismatch):
             asyncio.run(hub._apply_verdict(CONTAINER, rid, "wrong-dest", "allow"))
-        assert rid in hub._live_verdicts
-        assert hub._live_verdicts_ts[rid] == original_ts
+        assert hub._live_verdicts[rid] is original
 
 
 class TestReadVerdictTtlFromConfig:
@@ -792,21 +792,20 @@ class TestReadVerdictTtlFromConfig:
         monkeypatch.setattr("terok_util.paths.read_config_section", _boom)
         assert _read_verdict_ttl_from_config() == DEFAULT_VERDICT_TTL
 
-    def test_timestamp_preserved_on_shield_failure(self) -> None:
-        """A failed shield call restores the binding with its original timestamp."""
+    def test_deadline_preserved_on_unknown_outcome(self) -> None:
+        """An unknown outcome never extends the request's original deadline."""
         hub = _hub(verdict_ttl=3600.0)
         hub._verdict_client = AsyncMock()
         hub._verdict_client.apply = AsyncMock(return_value=(False, "shield failed"))
         hub._update_live_verdicts(_blocked())
         rid = f"{CONTAINER}:1"
-        original_ts = hub._live_verdicts_ts[rid]
+        deadline = hub._live_verdicts[rid].deadline
 
         with pytest.raises(ShieldCliFailed):
             asyncio.run(hub._apply_verdict(CONTAINER, rid, DOMAIN, "allow"))
 
-        # Binding and timestamp are restored for retry
-        assert rid in hub._live_verdicts
-        assert hub._live_verdicts_ts[rid] == original_ts
+        assert hub._live_verdicts[rid].phase is _VerdictPhase.UNKNOWN
+        assert hub._live_verdicts[rid].deadline == deadline
 
 
 # ── Mute: who is asked, not what the shield did ───────────────────────

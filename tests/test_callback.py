@@ -50,6 +50,25 @@ class TestCallbackNotifier:
         nid = await notifier.notify("Title")
         assert nid >= 1
 
+    async def test_notify_carries_state_and_retires_replaced_callback(self) -> None:
+        """An Unknown update cannot retain the prior prompt's actions."""
+        received: list[Notification] = []
+        notifier = CallbackNotifier(on_notify=received.append)
+        callback = Mock()
+        await notifier.on_action(1, callback)
+        await notifier.notify("Unknown", replaces_id=1, state="unknown", timeout_ms=0)
+        notifier.invoke_action(1, "allow")
+        callback.assert_not_called()
+        assert received[0].state == "unknown"
+        assert received[0].actions == []
+
+    async def test_close_notifies_consumer(self) -> None:
+        """A lifecycle purge removes the frontend's tracked row as well as its action."""
+        closed = Mock()
+        notifier = CallbackNotifier(on_close=closed)
+        await notifier.close(1)
+        closed.assert_called_once_with(1)
+
     async def test_on_action_stores_callback(self, notifier: CallbackNotifier) -> None:
         """on_action() stores a callback for later invocation."""
         cb = Mock()

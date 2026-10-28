@@ -4,18 +4,17 @@
 """Transport-only varlink client for ``org.terok.Clearance1``.
 
 Connects to the hub over the clearance unix socket, streams events via
-a background subscriber task, and exposes ``verdict()`` and the mute
-calls for the companion RPC channel.  Callers with no subscription use
-the one-shot [`set_container_mute`][terok_clearance.client.client.set_container_mute]
-and [`container_mutes`][terok_clearance.client.client.container_mutes],
-which raise instead of answering "unknown".  Doesn't know anything about notification
+a background subscriber task, and exposes verdict and mute calls on independent
+per-call connections. Callers with no subscription use
+[`set_container_mute`][terok_clearance.client.client.set_container_mute] and
+[`container_mutes`][terok_clearance.client.client.container_mutes].
+Doesn't know anything about notification
 rendering or desktop state — that's [`EventSubscriber`][terok_clearance.EventSubscriber]'s job and
 lives one module up.
 
-Why two connections: varlink is strictly serial per connection (one
-reply-at-a-time, no multiplexing).  A long-lived ``Subscribe(more=true)``
-would block every ``Verdict()`` call on the same transport, so we open
-one connection for the event stream and a second for the RPC path.
+A long-lived ``Subscribe(more=true)`` cannot share its connection with
+verdict calls. Each verdict also owns its connection so timeout,
+cancellation and stream reconnect cannot disrupt another decision.
 """
 
 from __future__ import annotations
@@ -39,6 +38,9 @@ from terok_clearance.wire.interface import Clearance1Interface
 from terok_clearance.wire.socket import default_clearance_socket_path
 
 _log = logging.getLogger(__name__)
+
+#: Bound connection and reply waits, allowing the helper's 15s deadline to finish first.
+_VERDICT_RPC_TIMEOUT_S = 30.0
 
 EventCallback = Callable[[ClearanceEvent], Awaitable[None]]
 
@@ -102,16 +104,16 @@ class ClearanceClient:
 
     Two async coroutines to drive:
 
-    * [`start`][terok_clearance.client.client.ClearanceClient.start] — open the subscribe + RPC connections and begin
-      relaying events to the user-supplied callback.  Returns once both
-      channels are live; events arrive via ``on_event`` from then on.
+    * [`start`][terok_clearance.client.client.ClearanceClient.start] — open the subscription and begin
+      relaying events to the user-supplied callback. Events arrive via
+      ``on_event`` from then on; verdict connections open on demand.
     * [`verdict`][terok_clearance.client.client.ClearanceClient.verdict] — RPC call; returns ``True`` if ``terok-shield``
-      applied the action, ``False`` on any refusal or shield failure.
+      applied the action, ``False`` when application is not confirmed.
       The refusal reason is logged at WARNING.
 
     [`set_mute`][terok_clearance.client.client.ClearanceClient.set_mute] and
     [`mutes`][terok_clearance.client.client.ClearanceClient.mutes] ride the
-    same RPC connection.  Both answer ``None`` when the call did not land,
+    same per-call connection lifecycle. Both answer ``None`` when the call did not land,
     so a UI can say "unknown" instead of repeating what it asked for.
 
     The callback runs on the same event loop as the rest of the client;
@@ -142,9 +144,9 @@ class ClearanceClient:
         self._socket_path = socket_path or default_clearance_socket_path()
         self._on_event: EventCallback | None = None
         self._sub_transport: VarlinkTransport | None = None
-        self._rpc_transport: VarlinkTransport | None = None
         self._sub_proxy: VarlinkInterfaceProxy | None = None
-        self._rpc_proxy: VarlinkInterfaceProxy | None = None
+        self._rpc_protocols: set[VarlinkClientProtocol] = set()
+        self._generation = 0
         self._stream_task: asyncio.Task[None] | None = None
         self._stopping = False
         # Set by [`poke_reconnect`][terok_clearance.client.client.ClearanceClient.poke_reconnect]; awaited inside the back-off
@@ -154,7 +156,7 @@ class ClearanceClient:
         self._reconnect_poke = asyncio.Event()
 
     async def start(self, on_event: EventCallback) -> None:
-        """Open both connections and begin relaying events to *on_event*.
+        """Open the subscription and begin relaying events to *on_event*.
 
         The initial connect is awaited synchronously so callers see
         ``start()`` return only after the subscription is live — a
@@ -170,45 +172,42 @@ class ClearanceClient:
         self._stream_task = asyncio.create_task(self._run_stream())
 
     async def _connect(self) -> None:
-        """Open both varlink connections and build proxies.
+        """Open the subscription connection and build its proxy.
 
-        Rolls back the first transport if the second connect (or either
-        proxy build) raises, so a partial failure doesn't leak a live
-        socket and leave the instance half-open.
+        Roll back the transport if proxy creation fails. Reconnecting
+        the stream never closes an in-flight verdict connection.
         """
         try:
             self._sub_transport, sub_proto = await connect_unix_varlink(
                 VarlinkClientProtocol, str(self._socket_path)
             )
-            self._rpc_transport, rpc_proto = await connect_unix_varlink(
-                VarlinkClientProtocol, str(self._socket_path)
-            )
             self._sub_proxy = sub_proto.make_proxy(Clearance1Interface)
-            self._rpc_proxy = rpc_proto.make_proxy(Clearance1Interface)
         except BaseException:
-            self._close_transports()
+            self._close_subscription()
             raise
 
-    def _close_transports(self) -> None:
-        """Drop both transports + proxies; next I/O forces a reconnect."""
-        for t in (self._sub_transport, self._rpc_transport):
-            if t is not None:
-                with contextlib.suppress(Exception):
-                    t.close()
+    def _close_subscription(self) -> None:
+        """Drop the event channel without disturbing independent verdict calls."""
+        if self._sub_transport is not None:
+            with contextlib.suppress(Exception):
+                self._sub_transport.close()
         self._sub_transport = None
-        self._rpc_transport = None
         self._sub_proxy = None
-        self._rpc_proxy = None
 
     async def stop(self) -> None:
-        """Close both connections and await the stream task."""
+        """Fence opening calls, close active connections and await the stream task."""
         self._stopping = True
+        self._generation += 1
+        for protocol in tuple(self._rpc_protocols):
+            with contextlib.suppress(Exception):
+                protocol.close()
+        self._rpc_protocols.clear()
         if self._stream_task is not None:
             self._stream_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._stream_task
             self._stream_task = None
-        self._close_transports()
+        self._close_subscription()
 
     def poke_reconnect(self) -> None:
         """Skip any in-flight reconnect back-off and retry immediately.
@@ -223,24 +222,23 @@ class ClearanceClient:
         """Apply *action* (``allow`` / ``deny``) to *dest* via the hub's ``Verdict`` RPC.
 
         Returns ``True`` when the hub accepted and applied the verdict,
-        ``False`` for any refusal (unknown request_id, tuple mismatch,
-        invalid action, shield-exec failure).  Callers typically ignore
-        the return value and let the subsequent ``verdict_applied``
-        event drive UI updates; refusal reasons are logged at WARNING.
-        For a shield-exec failure, the event carries shield's stderr as
-        ``reason``, so a popup can explain the failure without this
-        method's return value.
+        ``False`` when application is unconfirmed, including refusal,
+        timeout or transport loss. One connection owns one dispatch;
+        failures never replay the decision. Cancelling or closing a call
+        cannot undo effects the hub may already have applied.
         """
-        if self._rpc_proxy is None:
-            _log.error("verdict() called before start()")
+        if self._stream_task is None or self._stopping:
+            _log.error("verdict() called while clearance client is stopped")
             return False
         try:
-            reply = await self._rpc_proxy.Verdict(
-                container=container,
-                request_id=request_id,
-                dest=dest,
-                action=action,
-            )
+            async with self._rpc_connection() as proxy:
+                reply = await proxy.Verdict(
+                    container=container,
+                    request_id=request_id,
+                    dest=dest,
+                    action=action,
+                )
+            return bool(reply.get("ok", False))
         except VarlinkErrorReply as err:
             _log.warning(
                 "Verdict refused for %s (%s → %s): %s",
@@ -250,8 +248,32 @@ class ClearanceClient:
                 err,
             )
             return False
-        # reply is {"ok": bool} per the return_parameter wrapper.
-        return bool(reply.get("ok", False))
+        except TimeoutError:
+            _log.warning("Verdict outcome unknown for %s: hub timed out", request_id)
+            return False
+        except Exception as exc:
+            _log.warning("Verdict outcome unknown for %s: %s", request_id, exc)
+            return False
+
+    @contextlib.asynccontextmanager
+    async def _rpc_connection(self) -> AsyncIterator[VarlinkInterfaceProxy]:
+        """Own one bounded RPC, fencing connections that finish opening after stop."""
+        if self._stream_task is None or self._stopping:
+            raise ConnectionError("clearance client is stopped")
+        generation = self._generation
+        # Own the protocol even if connect is cancelled after connection_made.
+        protocol = VarlinkClientProtocol()
+        self._rpc_protocols.add(protocol)
+        try:
+            async with asyncio.timeout(_VERDICT_RPC_TIMEOUT_S):
+                await connect_unix_varlink(lambda: protocol, str(self._socket_path))
+                if generation != self._generation:
+                    raise ConnectionError("clearance client stopped while connecting")
+                yield protocol.make_proxy(Clearance1Interface)
+        finally:
+            self._rpc_protocols.discard(protocol)
+            with contextlib.suppress(Exception):
+                protocol.close()
 
     async def set_mute(self, container: str, muted: bool) -> bool | None:
         """Mute or unmute *container*'s prompts via the hub's ``SetMute`` RPC.
@@ -266,13 +288,9 @@ class ClearanceClient:
         the state is unknown — the reason is logged at WARNING — and a UI
         must say so rather than claim either state.
         """
-        if self._rpc_proxy is None:
-            _log.warning(
-                "SetMute for %s not sent: no connection to %s", container, self._socket_path
-            )
-            return None
         try:
-            reply = await self._rpc_proxy.SetMute(container=container, muted=muted)
+            async with self._rpc_connection() as proxy:
+                reply = await proxy.SetMute(container=container, muted=muted)
         except self._RPC_FAILURES as err:
             _log.warning("SetMute for %s (muted=%s) failed: %s", container, muted, err)
             return None
@@ -287,11 +305,9 @@ class ClearanceClient:
         ``org.varlink.service.MethodNotFound``.  ``None`` must read as
         "unknown", never as "not muted"; the reason is logged at WARNING.
         """
-        if self._rpc_proxy is None:
-            _log.warning("Mutes() not sent: no connection to %s", self._socket_path)
-            return None
         try:
-            reply = await self._rpc_proxy.Mutes()
+            async with self._rpc_connection() as proxy:
+                reply = await proxy.Mutes()
         except self._RPC_FAILURES as err:
             _log.warning("Mutes() on %s failed: %s", self._socket_path, err)
             return None
@@ -333,7 +349,7 @@ class ClearanceClient:
                     _log.exception("clearance event stream died; reconnecting in %.1fs", backoff)
             if self._stopping:
                 return  # type: ignore[unreachable]
-            self._close_transports()
+            self._close_subscription()
             try:
                 await asyncio.wait_for(self._reconnect_poke.wait(), timeout=backoff)
             except TimeoutError:

@@ -1,18 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hub-side client for the verdict helper.
+"""Dispatch each pre-validated verdict once on its own helper connection.
 
-One method: [`VerdictClient.apply`][terok_clearance.verdict.client.VerdictClient.apply] forwards a pre-validated
-``(container, dest, action)`` triple to the helper and returns
-``(ok, stderr_snippet)`` — the same shape the inline
-``_run_shield`` used to return before the split.  Keeps the hub's
-verdict dispatch code identical shape-wise; the only change is that
-the shield exec happens in another process with different hardening.
-
-The connection is opened lazily and reused across verdicts so a
-flurry of clicks doesn't pay a per-call connect cost.  If the helper
-restarts out from under us, the next call reconnects.
+A missing reply leaves the outcome unknown: the helper may already
+have changed policy. Neither transport errors nor cancellation retry
+that decision or interfere with another decision's connection.
 """
 
 from __future__ import annotations
@@ -24,8 +17,6 @@ from pathlib import Path
 
 from asyncvarlink import (
     VarlinkClientProtocol,
-    VarlinkInterfaceProxy,
-    VarlinkTransport,
     connect_unix_varlink,
 )
 
@@ -34,78 +25,68 @@ from terok_clearance.verdict.socket import default_verdict_socket_path
 
 _log = logging.getLogger(__name__)
 
+#: Bound opening and reply waits, with headroom beyond the helper's CLI timeout.
+_HELPER_RPC_TIMEOUT_S = 15.0
+
 
 class VerdictClient:
     """Call ``Apply`` on the verdict helper over its unix varlink socket.
 
-    Lazy-connecting: the first [`apply`][terok_clearance.verdict.client.VerdictClient.apply] opens the transport; a
-    dropped connection reconnects on the next call.  Safe under
-    concurrent verdicts on one instance — asyncvarlink serialises
-    per-connection replies anyway, and the reconnect lock keeps two
-    callers from racing into the helper socket together.
+    Each decision owns one connection and one dispatch. A lost reply
+    cannot establish whether the helper changed policy, so it never
+    triggers a second dispatch. Concurrent decisions do not share
+    transports that one failing caller could close under another.
     """
 
     def __init__(self, *, socket_path: Path | None = None) -> None:
         """Remember the socket; default to [`default_verdict_socket_path`][terok_clearance.verdict.client.default_verdict_socket_path]."""
         self._socket_path = socket_path or default_verdict_socket_path()
-        self._transport: VarlinkTransport | None = None
-        self._proxy: VarlinkInterfaceProxy | None = None
-        self._connect_lock = asyncio.Lock()
+        self._protocols: set[VarlinkClientProtocol] = set()
+        self._generation = 0
 
     async def apply(self, container: str, dest: str, action: str) -> tuple[bool, str]:
         """Run one verdict via the helper; return ``(ok, stderr_snippet)``.
 
-        Returns ``(False, reason)`` if the helper is unreachable,
-        matching the shape callers used to get from the inline shield
-        exec.  Upstream error translation (``ShieldCliFailed``) still
-        happens in the hub.
+        ``False`` means success is not confirmed, not that no policy
+        changed. Closing or cancelling this call cannot undo a remote
+        mutation. Opening and reply waits share a bounded deadline;
+        timing out never retries. The next decision opens a new connection.
         """
-        for attempt in (1, 2):
-            try:
-                await self._ensure_connected()
-                # ``_ensure_connected`` guarantees ``_proxy`` is bound on
-                # return; the explicit check is for mypy.
-                if self._proxy is None:
-                    return False, "verdict helper unreachable: proxy not bound"
-                reply = await self._proxy.Apply(
-                    container=container,
-                    dest=dest,
-                    action=action,
+        generation = self._generation
+        # Own the protocol before connecting: asyncvarlink can be cancelled
+        # after connection_made but before returning the new transport.
+        protocol = VarlinkClientProtocol()
+        self._protocols.add(protocol)
+        try:
+            async with asyncio.timeout(_HELPER_RPC_TIMEOUT_S):
+                await connect_unix_varlink(lambda: protocol, str(self._socket_path))
+                if generation != self._generation:
+                    return False, "verdict client stopped before dispatch"
+                reply = await protocol.make_proxy(Verdict1Interface).Apply(
+                    container=container, dest=dest, action=action
                 )
-                return bool(reply["ok"]), str(reply.get("stderr", ""))
-            except (ConnectionResetError, BrokenPipeError, OSError) as exc:
-                # One auto-reconnect covers "helper restarted after our
-                # last call"; a second failure is genuinely unreachable.
-                _log.info("verdict helper unreachable (%s, attempt %d)", exc, attempt)
-                await self._disconnect()
-                if attempt == 2:
-                    return False, f"verdict helper unreachable: {exc}"
-        return False, "verdict helper unreachable"
+            return bool(reply["ok"]), str(reply.get("stderr", ""))
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            _log.warning("verdict outcome unknown: helper timed out")
+            return False, f"verdict outcome unknown: timed out after {_HELPER_RPC_TIMEOUT_S:g}s"
+        except Exception as exc:
+            _log.warning("verdict outcome unknown: %s", exc)
+            return False, f"verdict outcome unknown: {exc}"
+        finally:
+            self._protocols.discard(protocol)
+            with contextlib.suppress(Exception):
+                protocol.close()
 
     async def stop(self) -> None:
-        """Close the helper connection; no-op when not connected."""
-        await self._disconnect()
+        """Close current connections and fence any still-opening calls.
 
-    async def _ensure_connected(self) -> None:
-        """Open the socket + build the proxy if we don't have one already."""
-        if self._proxy is not None:
-            return
-        async with self._connect_lock:
-            # Double-checked locking: another task may have raced and set
-            # ``_proxy`` between the first check and the lock acquisition.
-            if self._proxy is not None:
-                return  # type: ignore[unreachable]
-            transport, proto = await connect_unix_varlink(
-                VarlinkClientProtocol, str(self._socket_path)
-            )
-            self._transport = transport
-            self._proxy = proto.make_proxy(Verdict1Interface)
-
-    async def _disconnect(self) -> None:
-        """Drop the cached transport + proxy; next call reconnects."""
-        transport = self._transport
-        self._transport = None
-        self._proxy = None
-        if transport is not None:
+        A later call may open a fresh connection. No claim is made that
+        closing a connection cancels the helper's side effects.
+        """
+        self._generation += 1
+        for protocol in tuple(self._protocols):
             with contextlib.suppress(Exception):
-                transport.close()
+                protocol.close()
+        self._protocols.clear()

@@ -272,7 +272,7 @@ async def test_a_tier_refusal_explains_itself_in_the_popup(hub: ClearanceHub) ->
     """The security tier's "use an override" line reaches the operator, not just a log.
 
     The whole path: the reader's prompt, the operator's Allow click, the
-    subscriber's ``Verdict`` (whose reply it never reads), shield's refusal,
+    subscriber's ``Verdict``, shield's refusal,
     and the hub's ``verdict_applied`` fan-out, which is what the failure
     popup is drawn from.
     """
@@ -298,12 +298,17 @@ async def test_a_tier_refusal_explains_itself_in_the_popup(hub: ClearanceHub) ->
         await _eventually(lambda: notifier.on_action.await_count == 1)
         click = notifier.on_action.await_args.args[1]
         click("allow")
-        await _eventually(lambda: notifier.notify.await_count == 2)
+        await _eventually(
+            lambda: (
+                notifier.notify.await_args.args[0] == f"Unknown: {DOMAIN}"
+                and TIER_REFUSAL_ADVICE in notifier.notify.await_args.args[1]
+            )
+        )
     finally:
         await subscriber.stop()
 
     title, body = notifier.notify.await_args.args[:2]
-    assert title == f"Allow failed: {DOMAIN}"
+    assert title == f"Unknown: {DOMAIN}"
     assert TIER_REFUSAL_ADVICE in body
 
 
@@ -436,34 +441,22 @@ async def test_event_callback_exception_is_logged_but_stream_survives(
 
 @pytest.mark.asyncio
 async def test_start_rollback_on_partial_connect_failure(tmp_path: Path) -> None:
-    """If the second transport dial fails, no live socket leaks behind."""
+    """If subscription proxy creation fails, its transport is rolled back."""
     import terok_clearance.client.client as client_mod
 
     sock = tmp_path / "clearance.sock"
-    first_transport = None
-    calls = {"n": 0}
-
-    async def flaky_connect(*args, **kwargs):  # noqa: ANN002,ANN003
-        nonlocal first_transport
-        calls["n"] += 1
-        if calls["n"] == 1:
-            # Succeed — the test wants this transport rolled back on failure.
-            # MagicMock for the transport because _close_transports calls
-            # ``t.close()`` synchronously; AsyncMock would produce an
-            # un-awaited coroutine warning.
-            first_transport = MagicMock()
-            return (first_transport, MagicMock())
-        raise OSError("simulated second-connect failure")
+    transport, protocol = MagicMock(), MagicMock()
+    protocol.make_proxy.side_effect = RuntimeError("simulated proxy failure")
+    connect = AsyncMock(return_value=(transport, protocol))
 
     c = ClearanceClient(socket_path=sock)
-    with patch.object(client_mod, "connect_unix_varlink", flaky_connect):
-        with pytest.raises(OSError, match="simulated second-connect failure"):
+    with patch.object(client_mod, "connect_unix_varlink", connect):
+        with pytest.raises(RuntimeError, match="simulated proxy failure"):
             await c.start(lambda _: None)
 
     assert c._sub_transport is None
-    assert c._rpc_transport is None
-    assert first_transport is not None
-    first_transport.close.assert_called()
+    assert c._sub_proxy is None
+    transport.close.assert_called_once()
 
 
 # ── Mute: identity, read-back and failure semantics ───────────────────
@@ -552,7 +545,7 @@ async def test_set_mute_refused_by_the_hub_is_unknown(tmp_path: Path) -> None:
     from asyncvarlink import GenericVarlinkErrorReply
 
     c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(
+    proxy = SimpleNamespace(
         SetMute=AsyncMock(
             side_effect=GenericVarlinkErrorReply(
                 UnknownContainer.name, {"container": OTHER_SHORT_ID, "expected": CONTAINER_SHORT_ID}
@@ -560,16 +553,22 @@ async def test_set_mute_refused_by_the_hub_is_unknown(tmp_path: Path) -> None:
         )
     )
 
-    assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    with patch.object(c, "_rpc_connection") as connection:
+        connection.return_value.__aenter__.return_value = proxy
+        assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    proxy.SetMute.assert_awaited_once_with(container=CONTAINER_SHORT_ID, muted=True)
 
 
 @pytest.mark.asyncio
 async def test_set_mute_on_a_dropped_connection_is_unknown(tmp_path: Path) -> None:
     """A hub that went away mid-call leaves the state unknown, not unchanged."""
     c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(SetMute=AsyncMock(side_effect=ConnectionResetError()))
+    proxy = SimpleNamespace(SetMute=AsyncMock(side_effect=ConnectionResetError()))
 
-    assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    with patch.object(c, "_rpc_connection") as connection:
+        connection.return_value.__aenter__.return_value = proxy
+        assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    proxy.SetMute.assert_awaited_once_with(container=CONTAINER_SHORT_ID, muted=True)
 
 
 @pytest.mark.asyncio
@@ -579,13 +578,16 @@ async def test_mutes_from_a_hub_that_predates_it_is_unknown(tmp_path: Path) -> N
     from asyncvarlink.serviceinterface import MethodNotFound
 
     c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(
+    proxy = SimpleNamespace(
         Mutes=AsyncMock(
             side_effect=GenericVarlinkErrorReply(MethodNotFound.name, {"method": "Mutes"})
         )
     )
 
-    assert await c.mutes() is None
+    with patch.object(c, "_rpc_connection") as connection:
+        connection.return_value.__aenter__.return_value = proxy
+        assert await c.mutes() is None
+    proxy.Mutes.assert_awaited_once()
 
 
 @pytest.mark.asyncio

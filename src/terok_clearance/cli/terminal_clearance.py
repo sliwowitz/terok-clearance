@@ -19,6 +19,7 @@ import contextlib
 import logging
 import signal
 import sys
+from dataclasses import replace
 
 from terok_util import configure
 
@@ -34,25 +35,30 @@ class _TerminalClearance:
     def __init__(self) -> None:
         """Initialise pending state."""
         self._pending: dict[int, Notification] = {}
-        self._notifier = CallbackNotifier(on_notify=self._on_notify)
+        self._notifier = CallbackNotifier(on_notify=self._on_notify, on_close=self._on_close)
         self._stop: asyncio.Event | None = None
 
     def _on_notify(self, notification: Notification) -> None:
         """Handle a notification from the EventSubscriber."""
-        if notification.replaces_id and notification.replaces_id in self._pending:
-            # Verdict applied — remove from pending
-            del self._pending[notification.replaces_id]
-            color = "\033[32m" if "Allowed" in notification.summary else "\033[31m"
-            print(f"{color}{notification.summary}  {notification.body}\033[0m")  # noqa: T201
-        elif notification.actions:
-            # New blocked connection
+        if notification.state in {"pending", "applying", "unknown"}:
+            self._pending.pop(notification.replaces_id, None)
             self._pending[notification.nid] = notification
+            color = "\033[31m" if notification.state == "unknown" else "\033[33m"
+            label = "BLOCKED  " if notification.state == "pending" else ""
             print(  # noqa: T201
-                f"\033[33m[{notification.nid}] BLOCKED  "
+                f"{color}[{notification.nid}] {label}"
                 f"{notification.summary}  {notification.body}\033[0m"
             )
+        elif notification.state in {"allowed", "denied"}:
+            self._pending.pop(notification.replaces_id, None)
+            color = "\033[32m" if notification.state == "allowed" else "\033[31m"
+            print(f"{color}{notification.summary}  {notification.body}\033[0m")  # noqa: T201
         else:
             print(f"{notification.summary}  {notification.body}")  # noqa: T201
+
+    def _on_close(self, notification_id: int) -> None:
+        """Retire a prompt when the subscriber invalidates its lifecycle."""
+        self._pending.pop(notification_id, None)
 
     def _show_pending(self) -> None:
         """Print the current pending requests."""
@@ -107,6 +113,11 @@ class _TerminalClearance:
             return
 
         action: VerdictAction = "allow" if cmd in ("a", "allow") else "deny"
+        pending = self._pending[nid]
+        if pending.state != "pending" or action not in {key for key, _ in pending.actions}:
+            print(f"Request [{nid}] is not awaiting a verdict.")  # noqa: T201
+            return
+        self._pending[nid] = replace(pending, state="applying", actions=[])
         self._notifier.invoke_action(nid, action)
 
     async def run(self) -> None:

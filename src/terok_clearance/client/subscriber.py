@@ -109,7 +109,7 @@ _HINT_BLOCK_PENDING: dict[str, Any] = {
 _HINT_SECURITY_ALERT: dict[str, Any] = {
     "urgency": Variant("y", 2),
 }
-"""Shield-down / verdict-failed — critical, no resident."""
+"""Shield-down — critical, no resident."""
 
 _HINT_CONFIRMATION: dict[str, Any] = {
     "urgency": Variant("y", 1),
@@ -235,6 +235,8 @@ class _PendingBlock:
     dossier: Dossier = field(default_factory=dict)
     count: int = 1
     first_seen: str = ""
+    state: str = "pending"
+    reason: str = ""
 
 
 class EventSubscriber:
@@ -285,6 +287,8 @@ class EventSubscriber:
         )
         # request_id → pending block + its notification.
         self._pending: dict[str, _PendingBlock] = {}
+        # Serialise presentation changes, never the remote verdict operation.
+        self._presentation_lock = asyncio.Lock()
         # container → notification_id of the active ShieldDown popup, so
         # ShieldUp can close the matching one before firing its brief
         # confirmation.  A stale "Shield DOWN" popup after shield is back
@@ -292,11 +296,13 @@ class EventSubscriber:
         self._shield_down_notifs: dict[str, int] = {}
         # Background action / lifecycle tasks we spawn.
         self._tasks: set[asyncio.Task[None]] = set()
+        self._stopping = False
 
     # ── Lifecycle ─────────────────────────────────────────────────────
 
     async def start(self) -> None:
         """Connect to the clearance hub and begin rendering its event stream."""
+        self._stopping = False
         await self._client.start(self._on_event)
         _log.info("clearance subscriber online")
 
@@ -311,14 +317,16 @@ class EventSubscriber:
         own would drop references to tasks still writing to handles we
         then close.
         """
+        self._stopping = True
+        await self._client.stop()
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
-        await self._client.stop()
-        self._pending.clear()
+        for container in {pending.container for pending in self._pending.values()}:
+            await self._purge_container(container)
         self._shield_down_notifs.clear()
 
     def poke_reconnect(self) -> None:
@@ -358,18 +366,17 @@ class EventSubscriber:
         ``_translate_reader_event``.  The renderer can interpolate
         freely without re-running the boundary check.
         """
+        if self._stopping:
+            return
         dossier = event.dossier
         enabled = self._enabled_categories
         if event.type == "connection_blocked":
             if NOTIFY_BLOCKED in enabled:
-                await self._handle_connection_blocked(event, dossier)
+                async with self._presentation_lock:
+                    await self._handle_connection_blocked(event, dossier)
         elif event.type == "verdict_applied":
-            if NOTIFY_VERDICT in enabled:
+            async with self._presentation_lock:
                 await self._handle_verdict_applied(event)
-            else:
-                # Drop the pending entry even when no resolution popup is
-                # rendered, so the in-memory dict doesn't grow unbounded.
-                self._pending.pop(event.request_id, None)
         elif event.type == "container_started":
             _log.info("Container started: %s", event.container)
             if NOTIFY_CONTAINER_STARTED in enabled:
@@ -379,7 +386,7 @@ class EventSubscriber:
             _log.info("Container exited: %s (reason=%s)", event.container, event.reason)
             # Pending purge is a state-cleanup concern, not a popup —
             # always run it regardless of category gating.
-            self._dispatch(self._handle_container_exited(event.container))
+            await self._handle_container_exited(event.container)
             if NOTIFY_CONTAINER_EXITED in enabled:
                 self._dispatch(
                     self._notify_container_exited(event.container, event.reason, dossier)
@@ -399,7 +406,7 @@ class EventSubscriber:
         elif event.type in {"shield_down", "shield_disengaged"}:
             allow_all = event.type == "shield_disengaged"
             _log.info("Shield down: %s (allow_all=%s)", event.container, allow_all)
-            self._dispatch(self._handle_shield_down(event.container))
+            await self._handle_shield_down(event.container)
             if NOTIFY_SHIELD_DOWN in enabled:
                 self._dispatch(
                     self._notify_shield_down(event.container, dossier, allow_all=allow_all)
@@ -423,6 +430,9 @@ class EventSubscriber:
         boundary; every downstream helper can interpolate it directly.
         """
         target = event.domain or event.dest
+        existing = self._pending.get(event.request_id)
+        if existing is not None and existing.state != "pending":
+            return
         if not target:
             _log.warning(
                 "Dropping connection_blocked with empty dest and domain [%s]",
@@ -451,13 +461,14 @@ class EventSubscriber:
             timeout_ms=0,
             replaces_id=prior.notification_id if prior else 0,
             container_id=event.container,
+            state="pending",
             **_notify_kwargs(dossier),
         )
         # A raising notify() must leave the prior record intact so the
         # lifecycle handlers keep a handle on the orphan popup.
         if prior is not None:
             self._pending.pop(prior.request_id, None)
-        self._pending[event.request_id] = _PendingBlock(
+        pending = self._pending[event.request_id] = _PendingBlock(
             notification_id=nid,
             container=event.container,
             request_id=event.request_id,
@@ -468,46 +479,25 @@ class EventSubscriber:
         )
         await self._notifier.on_action(
             nid,
-            lambda action: self._dispatch(
-                self._send_verdict(event.container, event.request_id, target, action)
-            ),
+            lambda action: self._dispatch(self._send_verdict(pending, action)),
         )
 
     def _live_block_on(self, container: str, target: str) -> _PendingBlock | None:
         """The pending block awaiting a verdict on this target, if any."""
         for pending in self._pending.values():
-            if pending.container == container and pending.target == target:
+            if (
+                pending.state == "pending"
+                and pending.container == container
+                and pending.target == target
+            ):
                 return pending
         return None
 
     async def _handle_verdict_applied(self, event: ClearanceEvent) -> None:
-        """Replace the pending notification in place with the verdict outcome.
-
-        A failed verdict's body adds the hub's ``reason``, which is what
-        ``terok-shield`` said on stderr.  This matters most when the security
-        tier refuses an Allow.  Shield's line then says a ``shield.override``
-        is the only way through.  Without it, the operator gets a red "Allow
-        failed" with no explanation.  The text was sanitised by the hub
-        before fan-out, like every other event field.
-        """
-        pending = self._pending.pop(event.request_id, None)
+        """Replace the pending notification in place with the verdict outcome."""
+        pending = self._pending.get(event.request_id)
         if pending is None:
             return
-        dossier = pending.dossier
-        body = _identity_line(dossier, pending.container)
-        success_titles = {"allow": "Allowed", "deny": "Denied"}
-        failure_titles = {"allow": "Allow failed", "deny": "Deny failed"}
-        if event.ok:
-            title = f"{success_titles.get(event.action, event.action.title())}: {pending.target}"
-            hints = _HINT_CONFIRMATION
-        else:
-            title = (
-                f"{failure_titles.get(event.action, event.action.title() + ' failed')}: "
-                f"{pending.target}"
-            )
-            hints = _HINT_SECURITY_ALERT
-            if event.reason:
-                body = f"{body}\n{event.reason}"
         if event.container != pending.container:
             _log.warning(
                 "verdict_applied container mismatch for %s: event=%s pending=%s",
@@ -515,15 +505,53 @@ class EventSubscriber:
                 event.container,
                 pending.container,
             )
-        await self._notifier.notify(
-            title,
-            body,
-            replaces_id=pending.notification_id,
-            hints=hints,
-            timeout_ms=-1,
-            container_id=pending.container,
-            **_notify_kwargs(dossier),
-        )
+            return
+        if not event.ok:
+            await self._show_unknown(pending, event.reason)
+            return
+        self._pending.pop(event.request_id)
+        if NOTIFY_VERDICT not in self._enabled_categories:
+            await self._notifier.close(pending.notification_id)
+            return
+        state = "allowed" if event.action == "allow" else "denied"
+        dossier = pending.dossier
+        try:
+            await self._notifier.notify(
+                f"{state.capitalize()}: {pending.target}",
+                _identity_line(dossier, pending.container),
+                replaces_id=pending.notification_id,
+                hints=_HINT_CONFIRMATION,
+                timeout_ms=-1,
+                container_id=pending.container,
+                state=state,
+                **_notify_kwargs(dossier),
+            )
+        except Exception:
+            _log.exception("Failed to display confirmed verdict for %s", pending.request_id)
+            try:
+                await self._notifier.close(pending.notification_id)
+            except Exception:
+                _log.exception("Failed to close resolved prompt for %s", pending.request_id)
+
+    async def _show_unknown(self, pending: _PendingBlock, reason: str = "") -> None:
+        """Retain an uncertain outcome for operator attention, without retry actions."""
+        pending.state = "unknown"
+        pending.reason = reason or pending.reason
+        try:
+            pending.notification_id = await self._notifier.notify(
+                f"Unknown: {pending.target}",
+                f"{_identity_line(pending.dossier, pending.container)}\n"
+                "The verdict outcome is unknown; access may have changed. Check the shield state."
+                + (f"\n{pending.reason}" if pending.reason else ""),
+                replaces_id=pending.notification_id,
+                hints=_HINT_BLOCK_PENDING,
+                timeout_ms=0,
+                container_id=pending.container,
+                state="unknown",
+                **_notify_kwargs(pending.dossier),
+            )
+        except Exception:
+            _log.exception("Failed to display Unknown verdict for %s", pending.request_id)
 
     # ── shield_down / container_exited cleanup ────────────────────────
 
@@ -546,17 +574,20 @@ class EventSubscriber:
 
     async def _purge_container(self, container: str) -> None:
         """Drop every pending block for *container* and close its popups."""
-        stale = [pending for pending in self._pending.values() if pending.container == container]
-        for pending in stale:
-            self._pending.pop(pending.request_id, None)
-            try:
-                await self._notifier.close(pending.notification_id)
-            except Exception:
-                _log.exception(
-                    "Failed to close stale notification %d for %s",
-                    pending.notification_id,
-                    container,
-                )
+        async with self._presentation_lock:
+            stale = [
+                pending for pending in self._pending.values() if pending.container == container
+            ]
+            for pending in stale:
+                self._pending.pop(pending.request_id, None)
+                try:
+                    await self._notifier.close(pending.notification_id)
+                except Exception:
+                    _log.exception(
+                        "Failed to close stale notification %d for %s",
+                        pending.notification_id,
+                        container,
+                    )
 
     # ── shield state / lifecycle popups ───────────────────────────────
 
@@ -635,20 +666,55 @@ class EventSubscriber:
 
     # ── verdict routing ───────────────────────────────────────────────
 
-    async def _send_verdict(
-        self, container: str, request_id: str, target: str, action: str
-    ) -> None:
-        """Fire a verdict via the hub's varlink RPC channel."""
-        _log.info("Sending verdict: %s / %s (%s) → %s", container, request_id, target, action)
+    async def _send_verdict(self, pending: _PendingBlock, action: str) -> None:
+        """Claim this exact prompt once, then display any unconfirmed result as Unknown."""
+        async with self._presentation_lock:
+            if (
+                self._pending.get(pending.request_id) is not pending
+                or pending.state != "pending"
+                or action not in VERDICT_ACTIONS
+            ):
+                return
+            pending.state = "applying"
+            try:
+                pending.notification_id = await self._notifier.notify(
+                    f"Applying {action}: {pending.target}",
+                    _identity_line(pending.dossier, pending.container),
+                    replaces_id=pending.notification_id,
+                    hints=_HINT_BLOCK_PENDING,
+                    timeout_ms=0,
+                    container_id=pending.container,
+                    state="applying",
+                    **_notify_kwargs(pending.dossier),
+                )
+            except Exception:
+                _log.exception("Failed to display applying verdict for %s", pending.request_id)
         try:
-            await self._client.verdict(container, request_id, target, action)
+            ok = await self._client.verdict(
+                pending.container, pending.request_id, pending.target, action
+            )
         except Exception:
-            _log.exception("Failed to send verdict for %s", request_id)
+            _log.exception("Unconfirmed verdict for %s", pending.request_id)
+            ok = False
+        async with self._presentation_lock:
+            if self._pending.get(pending.request_id) is pending:
+                await self._handle_verdict_applied(
+                    ClearanceEvent(
+                        type="verdict_applied",
+                        container=pending.container,
+                        request_id=pending.request_id,
+                        action=action,
+                        ok=ok,
+                    )
+                )
 
     # ── Internal helpers ──────────────────────────────────────────────
 
     def _dispatch(self, coro: Coroutine[Any, Any, None]) -> None:
         """Schedule an async coroutine as a tracked background task."""
+        if self._stopping:
+            coro.close()
+            return
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

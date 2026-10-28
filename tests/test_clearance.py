@@ -13,9 +13,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from terok_clearance.cli.terminal_clearance import _TerminalClearance, run_clearance
+from terok_clearance.client.subscriber import NOTIFY_BLOCKED, EventSubscriber
 from terok_clearance.commands import COMMANDS
-from terok_clearance.domain.events import VERDICT_ACTIONS
+from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent
 from terok_clearance.notifications.callback import Notification
+
+from .conftest import CONTAINER, DEST_IP
 
 
 def _make_notification(**overrides: object) -> Notification:
@@ -24,9 +27,10 @@ def _make_notification(**overrides: object) -> Notification:
         "nid": 1,
         "summary": "Blocked: foo.com:443",
         "body": "Container: c1",
-        "actions": [],
+        "actions": [(action, action.capitalize()) for action in VERDICT_ACTIONS],
         "replaces_id": 0,
         "timeout_ms": 0,
+        "state": "pending",
     }
     return Notification(**(defaults | overrides))
 
@@ -46,7 +50,9 @@ class TestOnNotify:
         """An 'Allowed' replaces_id notification removes from pending."""
         tc = _TerminalClearance()
         tc._pending[1] = _make_notification()
-        n = _make_notification(summary="Allowed: foo.com", replaces_id=1, timeout_ms=5000)
+        n = _make_notification(
+            summary="Allowed: foo.com", replaces_id=1, timeout_ms=5000, state="allowed"
+        )
         tc._on_notify(n)
         assert 1 not in tc._pending
         out = capsys.readouterr().out
@@ -57,7 +63,7 @@ class TestOnNotify:
         """A 'Denied' replaces_id notification uses red color."""
         tc = _TerminalClearance()
         tc._pending[2] = _make_notification(nid=2)
-        n = _make_notification(nid=2, summary="Denied: foo.com", replaces_id=2)
+        n = _make_notification(nid=2, summary="Denied: foo.com", replaces_id=2, state="denied")
         tc._on_notify(n)
         assert 2 not in tc._pending
         out = capsys.readouterr().out
@@ -67,7 +73,7 @@ class TestOnNotify:
     def test_informational_notification(self, capsys) -> None:
         """A notification without actions or replaces_id is printed plainly."""
         tc = _TerminalClearance()
-        n = _make_notification(summary="Info", body="details")
+        n = _make_notification(summary="Info", body="details", state="", actions=[])
         tc._on_notify(n)
         assert 1 not in tc._pending
         out = capsys.readouterr().out
@@ -77,9 +83,46 @@ class TestOnNotify:
     def test_replaces_unknown_nid_treated_as_informational(self, capsys) -> None:
         """replaces_id pointing to an unknown nid falls through to plain print."""
         tc = _TerminalClearance()
-        n = _make_notification(replaces_id=99)
+        n = _make_notification(replaces_id=99, state="", actions=[])
         tc._on_notify(n)
         capsys.readouterr()  # just ensure no crash
+
+    @pytest.mark.parametrize("state", ["pending", "applying", "unknown"])
+    def test_attention_state_replacement_stays_listed(self, capsys, state: str) -> None:
+        """Replacing a prompt need not mean that its outcome was confirmed."""
+        tc = _TerminalClearance()
+        tc._on_notify(_make_notification())
+        update = _make_notification(summary=state.title(), replaces_id=1, state=state, actions=[])
+        tc._on_notify(update)
+        assert tc._pending[1] is update
+        capsys.readouterr()
+        tc._handle_input("list")
+        assert state.title() in capsys.readouterr().out
+
+    def test_denied_color_ignores_allowed_in_summary(self, capsys) -> None:
+        """A target label cannot turn a denial into a green confirmation."""
+        tc = _TerminalClearance()
+        tc._on_notify(_make_notification(summary="Allowed in target name", state="denied"))
+        assert "\033[31m" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("lifecycle", ["container_exited", "shield_down", "shield_disengaged"])
+    async def test_lifecycle_retires_unknown(self, lifecycle: str) -> None:
+        """Subscriber retirement reaches the terminal's persistent attention list."""
+        tc = _TerminalClearance()
+        subscriber = EventSubscriber(
+            tc._notifier, client=Mock(), enabled_categories={NOTIFY_BLOCKED}
+        )
+        await subscriber._on_event(
+            ClearanceEvent(
+                type="connection_blocked", container=CONTAINER, request_id="1", dest=DEST_IP
+            )
+        )
+        await subscriber._on_event(
+            ClearanceEvent(type="verdict_applied", container=CONTAINER, request_id="1", ok=False)
+        )
+        assert tc._pending[1].state == "unknown"
+        await subscriber._on_event(ClearanceEvent(type=lifecycle, container=CONTAINER))
+        assert not tc._pending
 
 
 class TestHandleInput:
@@ -93,6 +136,27 @@ class TestHandleInput:
         tc._pending[1] = _make_notification()
         tc._handle_input("a 1")
         cb.assert_called_once_with("allow")
+        assert tc._pending[1].state == "applying"
+        assert not tc._pending[1].actions
+
+    @pytest.mark.parametrize("state", ["applying", "unknown"])
+    def test_consumed_request_cannot_invoke_stale_action(self, capsys, state: str) -> None:
+        """Unknown remains visible without permitting Allow or Deny."""
+        tc = _TerminalClearance()
+        callback = tc._notifier._callbacks[1] = Mock()
+        tc._pending[1] = _make_notification(state=state)
+        tc._handle_input("a 1")
+        tc._handle_input("d 1")
+        callback.assert_not_called()
+        assert "not awaiting a verdict" in capsys.readouterr().out
+
+    def test_action_must_be_offered(self) -> None:
+        """A pending row cannot dispatch an action absent from its notification."""
+        tc = _TerminalClearance()
+        callback = tc._notifier._callbacks[1] = Mock()
+        tc._pending[1] = _make_notification(actions=[("deny", "Deny")])
+        tc._handle_input("a 1")
+        callback.assert_not_called()
 
     def test_allow_long_form(self) -> None:
         """'allow <N>' also works."""

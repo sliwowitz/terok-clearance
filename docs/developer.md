@@ -67,6 +67,15 @@ make test-unit    # runs tests/ with coverage
 The current test suite does not require a desktop session or notification
 daemon. Generated reports go under `reports/`.
 
+For asynchronous verdict races, use `asyncio.Event` barriers to stop at
+dispatch and release the reply after a lifecycle change. Advance only the
+hub's injected clock, not the event loop clock; bound waits and reap every
+task. `test_verdict_lifecycle.py` covers these interleavings.
+`test_verdict_client.py` also uses a real temporary Unix/varlink socket to
+apply a fake effect and drop its reply. Neither test needs a desktop,
+Podman, or a real firewall. These tests do not prove nftables or container
+namespace behavior, which needs separate host-level validation.
+
 ## Architecture
 
 ### Module structure
@@ -82,6 +91,30 @@ runtime/            — shared serve() helpers for the standalone entry points
 cli/ + commands.py  — the `terok-clearance-hub` CLI registry
 __init__            — public API re-exports
 ```
+
+### Verdict outcomes
+
+Each observed request has one immutable binding and admission deadline.
+A decision claims it before dispatch; concurrent clicks, late failures and
+cancellation cannot restore that authorization. An identical observation
+does not extend the deadline. Each UI-to-hub and hub-to-helper dispatch
+owns its connection and has a reply deadline, independent of the admission
+deadline. Stream reconnection cannot close another decision's connection;
+a lost reply is never automatically retried.
+
+**Unknown** means application was not confirmed, not that policy is unchanged.
+It remains an attention-requiring, action-free notification. A confirmed
+reply resolves it; lifecycle invalidation removes the request. The existing
+wire event `verdict_applied` with `ok=false` carries this uncertainty without
+changing the Shield-facing API. Expiry limits new decisions, not remote
+effects already in flight.
+
+This state is in-memory and live-delivered, not a durable approval inbox.
+Unknown records are retained until lifecycle invalidation or hub shutdown;
+they do not expire silently. Reconnection replay, running-instance fencing
+and serialization with external policy writers are not provided here.
+Consequently no **Repeat** action is exposed: opening that path requires a
+verified backend contract, not just another request to the same container name.
 
 ### Dependency rules
 
