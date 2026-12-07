@@ -450,13 +450,16 @@ async def test_start_rollback_on_partial_connect_failure(tmp_path: Path) -> None
     connect = AsyncMock(return_value=(transport, protocol))
 
     c = ClearanceClient(socket_path=sock)
-    with patch.object(client_mod, "connect_unix_varlink", connect):
+    with (
+        patch.object(client_mod, "connect_unix_varlink", connect),
+        patch.object(client_mod, "VarlinkClientProtocol", return_value=protocol),
+    ):
         with pytest.raises(RuntimeError, match="simulated proxy failure"):
             await c.start(lambda _: None)
 
     assert c._sub_transport is None
     assert c._sub_proxy is None
-    transport.close.assert_called_once()
+    protocol.close.assert_called_once()
 
 
 # ── Mute: identity, read-back and failure semantics ───────────────────

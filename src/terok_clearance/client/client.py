@@ -52,12 +52,13 @@ async def _one_shot(socket_path: Path) -> AsyncIterator[VarlinkInterfaceProxy]:
     Callers bound the whole exchange with [`asyncio.wait_for`][asyncio.wait_for]
     when a wedged hub must not stall them; cancellation still closes the socket.
     """
-    transport, proto = await connect_unix_varlink(VarlinkClientProtocol, str(socket_path))
+    proto = VarlinkClientProtocol()
     try:
+        await connect_unix_varlink(lambda: proto, str(socket_path))
         yield proto.make_proxy(Clearance1Interface)
     finally:
         with contextlib.suppress(Exception):
-            transport.close()
+            proto.close()
 
 
 async def set_container_mute(socket_path: Path, container: str, muted: bool) -> bool:
@@ -177,13 +178,17 @@ class ClearanceClient:
         Roll back the transport if proxy creation fails. Reconnecting
         the stream never closes an in-flight verdict connection.
         """
+        sub_proto = VarlinkClientProtocol()
         try:
-            self._sub_transport, sub_proto = await connect_unix_varlink(
-                VarlinkClientProtocol, str(self._socket_path)
+            self._sub_transport, _ = await connect_unix_varlink(
+                lambda: sub_proto, str(self._socket_path)
             )
             self._sub_proxy = sub_proto.make_proxy(Clearance1Interface)
         except BaseException:
-            self._close_subscription()
+            with contextlib.suppress(Exception):
+                sub_proto.close()
+            self._sub_transport = None
+            self._sub_proxy = None
             raise
 
     def _close_subscription(self) -> None:
