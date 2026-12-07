@@ -77,6 +77,11 @@ depends_on = []
 [[modules]]
 path = "terok_clearance.wire.interface"
 layer = "wire"
+depends_on = ["terok_clearance.wire.approvals"]
+
+[[modules]]
+path = "terok_clearance.wire.approvals"
+layer = "wire"
 depends_on = []
 
 [[modules]]
@@ -102,6 +107,11 @@ depends_on = []
 [[modules]]
 path = "terok_clearance.notifications.protocol"
 layer = "domain"
+depends_on = []
+
+[[modules]]
+path = "terok_clearance.notifications.approvals"
+layer = "infrastructure"
 depends_on = []
 
 [[modules]]
@@ -175,6 +185,7 @@ path = "terok_clearance.client.subscriber"
 layer = "infrastructure"
 depends_on = [
     "terok_clearance.client.client",
+    "terok_clearance.notifications.approvals",
     # notifications.protocol is only referenced under TYPE_CHECKING —
     # tach.ignore_type_checking_imports skips it, so it's not in deps.
 ]

@@ -3,8 +3,10 @@
 
 """The ``org.terok.Clearance1`` varlink interface — events out, verdicts in.
 
-Subscribers call ``Subscribe()`` with ``more=true`` and receive a stream
-of [`ClearanceEvent`][terok_clearance.domain.events.ClearanceEvent] records until
+Approval consumers call ``WatchApprovals()`` for complete current state and
+``Decide()`` with the observed hub epoch, request ID and binding revision.
+The hub, not the caller, chooses the effect subject. Legacy event consumers
+call ``Subscribe()`` with ``more=true`` and receive a stream of [`ClearanceEvent`][terok_clearance.domain.events.ClearanceEvent] records until
 the connection closes.  Verdict clients call ``Verdict()`` as a regular
 RPC; the hub validates the ``(container, request_id, dest)`` triple
 against its live-pending state before shelling out to ``terok-shield``.
@@ -16,11 +18,13 @@ introspect the service at runtime via the standard
 ``org.varlink.service.GetInterfaceDescription`` method.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 
 from asyncvarlink import VarlinkInterface, varlinkmethod
 
 from terok_clearance.domain.events import ClearanceEvent
+from terok_clearance.wire.approvals import ShieldApprovalSnapshot
 
 #: Interface name used for varlink dispatch and ``varlinkctl`` introspection.
 #: The transport is a plain unix socket (no D-Bus daemon in the loop); the
@@ -47,6 +51,9 @@ class Clearance1Interface(VarlinkInterface, name=CLEARANCE_INTERFACE_NAME):
       connection was already refused before the hub saw it.
     * ``mutes`` — reads the mute set back, so a UI can show the state the
       hub actually holds instead of the last thing it asked for.
+    * ``approval_stream_factory`` — complete, coalesced current-state views.
+    * ``decide`` — claims the observed epoch/ID/revision binding, without a
+      caller-supplied effect subject or automatic retry.
 
     Containers are addressed by the key their events carry in
     ``ClearanceEvent.container``: under the terok supervisor, the 12-char
@@ -59,12 +66,30 @@ class Clearance1Interface(VarlinkInterface, name=CLEARANCE_INTERFACE_NAME):
         apply_verdict: Callable[[str, str, str, str], Awaitable[bool]],
         set_mute: Callable[[str, bool], Awaitable[bool]],
         mutes: Callable[[], Awaitable[list[str]]],
+        approval_stream_factory: Callable[[], AsyncGenerator[ShieldApprovalSnapshot]],
+        decide: Callable[[str, str, int, str], Awaitable[bool]],
     ) -> None:
         """Bind the event stream factory and the verdict, mute and mute-query callables."""
         self._event_stream_factory = event_stream_factory
         self._apply_verdict = apply_verdict
         self._set_mute = set_mute
         self._mutes = mutes
+        self._approval_stream_factory = approval_stream_factory
+        self._decide = decide
+
+    @varlinkmethod(return_parameter="snapshot", delay_generator=False)
+    async def WatchApprovals(self) -> AsyncIterator[ShieldApprovalSnapshot]:  # noqa: N802
+        """Send complete current approval state initially and whenever it changes."""
+        async with aclosing(self._approval_stream_factory()) as snapshots:
+            async for snapshot in snapshots:
+                yield snapshot
+
+    @varlinkmethod(return_parameter="ok")
+    async def Decide(  # noqa: N802
+        self, *, epoch: str, request_id: str, revision: int, action: str
+    ) -> bool:
+        """Claim the exact observed binding; the hub chooses its immutable effect subject."""
+        return await self._decide(epoch, request_id, revision, action)
 
     @varlinkmethod(return_parameter="event", delay_generator=False)
     async def Subscribe(self) -> AsyncIterator[ClearanceEvent]:  # noqa: N802

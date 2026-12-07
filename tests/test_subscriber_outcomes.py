@@ -1,289 +1,249 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Deterministic interleavings of verdict replies, streamed outcomes and UI actions."""
+"""Shield snapshot projection preserves authority, identity and uncertain decisions."""
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, Mock
+from dataclasses import replace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from terok_clearance.client.subscriber import NOTIFY_BLOCKED, EventSubscriber
+from terok_clearance.domain.approvals import DecisionOutcome
 from terok_clearance.domain.events import ClearanceEvent
 from terok_clearance.notifications.callback import CallbackNotifier, Notification
+from terok_clearance.wire.approvals import ShieldApproval, ShieldApprovalSnapshot
 
-from .conftest import CONTAINER, DEST_IP
+from .conftest import CONTAINER, DEST_IP, DOMAIN
 
 REQUEST = f"{CONTAINER}:1"
+EPOCH = "first-hub"
 BARRIER_TIMEOUT = 5.0
 
 
-def _block(request: str = REQUEST) -> ClearanceEvent:
-    """A request whose destination is shared by successive reader events."""
-    return ClearanceEvent(
-        type="connection_blocked", container=CONTAINER, request_id=request, dest=DEST_IP
+def _snapshot(
+    state: str = "pending", *, epoch: str = EPOCH, request: str = REQUEST, revision: int = 1
+) -> ShieldApprovalSnapshot:
+    """One authoritative binding with a complete trusted dossier."""
+    event = ClearanceEvent(
+        type="connection_blocked",
+        container=CONTAINER,
+        request_id=request,
+        dest=DEST_IP,
+        domain=DOMAIN,
+        port=443,
+        proto=6,
+        dossier={"project": "p", "task": "t", "name": "original", "container_name": "worker"},
+    )
+    return ShieldApprovalSnapshot(
+        epoch,
+        [ShieldApproval(event, revision, state, "allow" if state != "pending" else "", "")],
+        True,
+        "",
     )
 
 
-def _outcome(ok: bool) -> ClearanceEvent:
-    """The stream's application outcome for the first request."""
-    return ClearanceEvent(
-        type="verdict_applied", container=CONTAINER, request_id=REQUEST, action="allow", ok=ok
-    )
+async def _feed(subscriber: EventSubscriber, snapshot: ShieldApprovalSnapshot | None) -> None:
+    """Admit a snapshot, then observe its separately owned notification delivery."""
+    await subscriber._on_approvals(snapshot)
+    if subscriber._presenter._render_task is not None:
+        await asyncio.wait_for(asyncio.shield(subscriber._presenter._render_task), BARRIER_TIMEOUT)
 
 
 @pytest.fixture
-def presentation() -> tuple[EventSubscriber, CallbackNotifier, list[Notification]]:
-    """Use the real callback backend, but a controllable verdict transport."""
+async def presentation() -> AsyncIterator[
+    tuple[EventSubscriber, CallbackNotifier, list[Notification]]
+]:
+    """Use a real callback backend and controlled one-shot decision transport."""
     notifications: list[Notification] = []
     notifier = CallbackNotifier(on_notify=notifications.append)
-    client = MagicMock(verdict=AsyncMock(return_value=False), stop=AsyncMock())
-    return EventSubscriber(notifier, client=client), notifier, notifications
-
-
-@asynccontextmanager
-async def _running_verdict(subscriber: EventSubscriber) -> AsyncIterator[asyncio.Task[None]]:
-    """Bound race-test waits and reap the action even when an assertion fails."""
-    task = asyncio.create_task(subscriber._send_verdict(subscriber._pending[REQUEST], "allow"))
+    client = MagicMock(
+        decide=AsyncMock(return_value=DecisionOutcome(False, "reply lost")), stop=AsyncMock()
+    )
+    subscriber = EventSubscriber(notifier, client=client)
     try:
-        async with asyncio.timeout(BARRIER_TIMEOUT):
-            yield task
+        yield subscriber, notifier, notifications
     finally:
-        task.cancel()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), BARRIER_TIMEOUT)
+        await subscriber.stop()
 
 
-@pytest.mark.parametrize("error", [None, OSError("reply lost")])
-async def test_unconfirmed_reply_stays_unknown_without_actions(presentation, error) -> None:
-    """Neither refusal nor transport failure proves that access was left unchanged."""
+async def test_snapshot_identity_and_exact_decision_binding(presentation) -> None:
     subscriber, notifier, notifications = presentation
-    subscriber._client.verdict.side_effect = error
-    await subscriber._on_event(_block())
-    pending = subscriber._pending[REQUEST]
-    await subscriber._send_verdict(pending, "allow")
-
-    assert notifications[-1].state == "unknown"
-    assert notifications[-1].timeout_ms == 0
-    assert notifications[-1].actions == []
-    assert subscriber._pending[REQUEST] is pending
-    notifier.invoke_action(pending.notification_id, "allow")
-    subscriber._client.verdict.assert_awaited_once()
-
-
-@pytest.mark.parametrize("reason_first", [False, True])
-async def test_unknown_diagnostic_survives_reply_stream_order(presentation, reason_first) -> None:
-    """The bare RPC result never erases a diagnostic delivered on the event stream."""
-    subscriber, _, notifications = presentation
-    await subscriber._on_event(_block())
-    detailed = _outcome(False)
-    detailed.reason = "Policy refusal: review the override."
-    outcomes = [detailed, _outcome(False)] if reason_first else [_outcome(False), detailed]
-    for event in outcomes:
-        await subscriber._on_event(event)
-
-    assert detailed.reason in notifications[-1].body
+    await _feed(subscriber, _snapshot())
+    row = notifications[-1]
+    assert (row.container_id, row.container_name, row.project, row.task_id, row.task_name) == (
+        CONTAINER,
+        "worker",
+        "p",
+        "t",
+        "original",
+    )
+    notifier.invoke_action(row.nid, "allow")
+    async with asyncio.timeout(BARRIER_TIMEOUT):
+        while not subscriber._client.decide.await_count:
+            await asyncio.sleep(0)
+        await asyncio.gather(*subscriber._presenter._tasks)
+    subscriber._client.decide.assert_awaited_once_with(EPOCH, REQUEST, 1, "allow")
     assert notifications[-1].state == "unknown"
     assert notifications[-1].actions == []
+    assert subscriber.has_unconfirmed
 
 
-async def test_unknown_survives_new_block_and_duplicate_does_not_reactivate(presentation) -> None:
-    """Only a pending prompt can be coalesced; Unknown retains its own attention row."""
+async def test_audit_events_cannot_create_or_resolve_approval(presentation) -> None:
     subscriber, _, notifications = presentation
-    await subscriber._on_event(_block())
-    await subscriber._on_event(_outcome(False))
-    unknown = subscriber._pending[REQUEST]
-    await subscriber._on_event(_block())
+    await subscriber._on_event(_snapshot().requests[0].event)
+    assert notifications == []
+    await _feed(subscriber, _snapshot("unknown"))
+    await subscriber._on_event(
+        ClearanceEvent(
+            type="verdict_applied",
+            container=CONTAINER,
+            request_id=REQUEST,
+            action="allow",
+            ok=True,
+        )
+    )
     assert notifications[-1].state == "unknown"
-    await subscriber._on_event(_block(f"{CONTAINER}:2"))
-    assert subscriber._pending[REQUEST] is unknown
-    assert unknown.state == "unknown"
-    assert notifications[-1].replaces_id == 0
-    assert notifications[-1].nid != unknown.notification_id
 
 
-async def test_stale_action_cannot_claim_replacement(presentation) -> None:
-    """A callback queued before coalescing cannot act on the new prompt."""
-    subscriber, _, _ = presentation
-    await subscriber._on_event(_block())
-    prior = subscriber._pending[REQUEST]
-    await subscriber._on_event(_block(f"{CONTAINER}:2"))
-    await subscriber._send_verdict(prior, "allow")
-    subscriber._client.verdict.assert_not_called()
-
-
-@pytest.mark.parametrize("late_reply", [False, True])
-async def test_stream_confirmation_wins_over_late_rpc_reply(presentation, late_reply) -> None:
-    """A confirmed application cannot be regressed by a later RPC failure."""
+async def test_same_destination_distinct_authoritative_ids_never_coalesce(presentation) -> None:
     subscriber, _, notifications = presentation
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def verdict(*_args):
-        entered.set()
-        await asyncio.wait_for(release.wait(), BARRIER_TIMEOUT)
-        return late_reply
-
-    subscriber._client.verdict.side_effect = verdict
-    await subscriber._on_event(_block())
-    async with _running_verdict(subscriber) as task:
-        await entered.wait()
-        await subscriber._on_event(_outcome(True))
-        release.set()
-        await task
-    assert notifications[-1].state == "allowed"
-    assert REQUEST not in subscriber._pending
+    first, second = _snapshot(), _snapshot(request=f"{CONTAINER}:2", revision=2)
+    await _feed(subscriber, replace(first, requests=first.requests + second.requests))
+    assert len(notifications) == 2
+    assert all(row.replaces_id == 0 for row in notifications)
 
 
-async def test_inflight_duplicate_cannot_restore_actions(presentation) -> None:
-    """A second action and repeated reader event do not reopen a claimed prompt."""
+async def test_new_epoch_is_distinct_and_old_unknown_survives_absence(presentation) -> None:
     subscriber, _, notifications = presentation
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def verdict(*_args):
-        entered.set()
-        await asyncio.wait_for(release.wait(), BARRIER_TIMEOUT)
-        return False
-
-    subscriber._client.verdict.side_effect = verdict
-    await subscriber._on_event(_block())
-    pending = subscriber._pending[REQUEST]
-    async with _running_verdict(subscriber) as task:
-        await entered.wait()
-        await subscriber._send_verdict(pending, "deny")
-        await subscriber._on_event(_block())
-        assert notifications[-1].state == "applying"
-        assert notifications[-1].actions == []
-        release.set()
-        await task
-    subscriber._client.verdict.assert_awaited_once()
-
-
-async def test_old_reply_cannot_replace_new_request_after_purge(presentation) -> None:
-    """Identity, not the request's spelling, fences completion after lifecycle cleanup."""
-    subscriber, _, notifications = presentation
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def verdict(*_args):
-        entered.set()
-        await asyncio.wait_for(release.wait(), BARRIER_TIMEOUT)
-        return False
-
-    subscriber._client.verdict.side_effect = verdict
-    await subscriber._on_event(_block())
-    async with _running_verdict(subscriber) as task:
-        await entered.wait()
-        await subscriber._purge_container(CONTAINER)
-        await subscriber._on_event(_block())
-        replacement = subscriber._pending[REQUEST]
-        release.set()
-        await task
-    assert subscriber._pending[REQUEST] is replacement
+    await _feed(subscriber, _snapshot("unknown"))
+    old = notifications[-1]
+    await _feed(subscriber, _snapshot(epoch="replacement-hub"))
     assert notifications[-1].state == "pending"
-
-
-async def test_unknown_is_attention_not_optional_confirmation(presentation) -> None:
-    """Suppressing informational verdict popups must not hide an uncertain outcome."""
-    subscriber, _, notifications = presentation
-    subscriber._enabled_categories = frozenset({NOTIFY_BLOCKED})
-    await subscriber._on_event(_block())
-    await subscriber._on_event(_outcome(False))
-    assert notifications[-1].state == "unknown"
-
-
-async def test_confirmed_outcome_resolves_unknown(presentation) -> None:
-    """A later genuine application event resolves uncertainty without an automatic retry."""
-    subscriber, _, notifications = presentation
-    await subscriber._on_event(_block())
-    await subscriber._send_verdict(subscriber._pending[REQUEST], "allow")
-    await subscriber._on_event(_outcome(True))
-    assert notifications[-1].state == "allowed"
-    assert REQUEST not in subscriber._pending
-
-
-async def test_successful_rpc_is_confirmation_without_stream_event(presentation) -> None:
-    """A lost stream notification need not leave a confirmed RPC outcome applying forever."""
-    subscriber, _, notifications = presentation
-    subscriber._client.verdict.return_value = True
-    await subscriber._on_event(_block())
-    await subscriber._send_verdict(subscriber._pending[REQUEST], "deny")
-    assert notifications[-1].state == "denied"
-    assert REQUEST not in subscriber._pending
+    assert notifications[-1].nid != old.nid
+    assert subscriber.has_unconfirmed
+    await _feed(subscriber, None)
+    assert notifications[-1].state == "pending"
+    assert notifications[-1].actions == []
+    assert subscriber.has_unconfirmed
 
 
 @pytest.mark.parametrize("lifecycle", ["container_exited", "shield_down", "shield_disengaged"])
-async def test_lifecycle_cleanup_precedes_next_stream_request(presentation, lifecycle) -> None:
-    """An old-run purge must not be queued behind the next run's new request."""
-    subscriber, _, _ = presentation
-    subscriber._enabled_categories = frozenset({NOTIFY_BLOCKED})
-    await subscriber._on_event(_block())
+async def test_lifecycle_does_not_erase_unknown_without_confirmation(
+    presentation, lifecycle
+) -> None:
+    subscriber, _, notifications = presentation
+    await _feed(subscriber, _snapshot("unknown"))
     await subscriber._on_event(ClearanceEvent(type=lifecycle, container=CONTAINER))
-    await subscriber._on_event(_block(f"{CONTAINER}:2"))
-    await asyncio.wait_for(asyncio.gather(*subscriber._tasks), BARRIER_TIMEOUT)
-    assert REQUEST not in subscriber._pending
-    assert subscriber._pending[f"{CONTAINER}:2"].state == "pending"
+    await _feed(subscriber, replace(_snapshot(), requests=[]))
+    assert subscriber.has_unconfirmed
+    assert any(row.state == "unknown" for row in notifications)
 
 
-async def test_applying_display_failure_does_not_drop_elected_verdict(presentation) -> None:
-    """A broken popup must not strand a claimed operator action before its RPC."""
-    subscriber, notifier, _ = presentation
-    await subscriber._on_event(_block())
-    notifier.notify = AsyncMock(side_effect=[OSError("display unavailable"), 1])
-    await subscriber._send_verdict(subscriber._pending[REQUEST], "allow")
-    subscriber._client.verdict.assert_awaited_once()
-    assert subscriber._pending[REQUEST].state == "unknown"
+async def test_snapshot_captured_identity_survives_changed_dossier(presentation) -> None:
+    subscriber, _, notifications = presentation
+    await _feed(subscriber, _snapshot())
+    updated = _snapshot("applied")
+    updated.requests[0].event.dossier["name"] = "renamed"
+    await _feed(subscriber, updated)
+    assert notifications[-1].state == "allowed"
+    assert notifications[-1].task_name == "original"
+    assert "original" in notifications[-1].body
+    assert "renamed" not in notifications[-1].body
 
 
-async def test_unknown_display_failure_does_not_suppress_later_outcome(presentation) -> None:
-    """A subsequent outcome can display Unknown after a transient notifier failure."""
-    subscriber, notifier, _ = presentation
-    await subscriber._on_event(_block())
-    notifier.notify = AsyncMock(side_effect=[OSError("display unavailable"), 1])
-    await subscriber._on_event(_outcome(False))
-    await subscriber._on_event(_outcome(False))
-    assert notifier.notify.await_count == 2
-    assert subscriber._pending[REQUEST].state == "unknown"
+async def test_confirmation_category_never_hides_uncertainty(presentation) -> None:
+    subscriber, _, notifications = presentation
+    subscriber._presenter._notify_applied = False
+    await _feed(subscriber, _snapshot("unknown"))
+    assert notifications[-1].state == "unknown"
+    await _feed(subscriber, _snapshot("applied"))
+    assert not subscriber.has_unconfirmed
 
 
-async def test_confirmed_display_failure_closes_obsolete_prompt(presentation) -> None:
-    """Do not leave a known-resolved request presented as actionable when its update fails."""
-    subscriber, notifier, _ = presentation
-    await subscriber._on_event(_block())
-    notifier.notify = AsyncMock(side_effect=OSError("display unavailable"))
-    notifier.close = AsyncMock()
-    await subscriber._on_event(_outcome(True))
-    notifier.close.assert_awaited_once_with(1)
-    assert REQUEST not in subscriber._pending
+async def test_disabled_block_category_does_not_offer_actions(presentation) -> None:
+    subscriber, _, notifications = presentation
+    subscriber._enabled_categories -= {NOTIFY_BLOCKED}
+    await _feed(subscriber, _snapshot())
+    assert notifications == []
 
 
-async def test_replacement_ids_are_used_for_updates_and_cleanup(presentation) -> None:
-    """Track the notifier's actual ID, including a backend that allocates anew."""
-    subscriber, notifier, _ = presentation
-    await subscriber._on_event(_block())
-    pending = subscriber._pending[REQUEST]
-    notifier.notify = AsyncMock(side_effect=[2, 3])
-    notifier.close = AsyncMock()
-    await subscriber._send_verdict(pending, "allow")
-    assert [call.kwargs["replaces_id"] for call in notifier.notify.await_args_list] == [1, 2]
-    assert pending.notification_id == 3
-    await subscriber._purge_container(CONTAINER)
-    notifier.close.assert_awaited_once_with(3)
-
-
-async def test_shutdown_retires_rows_and_refuses_incoming_actions(presentation) -> None:
-    """Callbacks queued during transport shutdown cannot submit new verdicts."""
+async def test_withdrawn_snapshot_disables_queued_action(presentation) -> None:
     subscriber, notifier, notifications = presentation
-    closed = notifier._on_close = Mock()
-    await subscriber._on_event(_block())
+    await _feed(subscriber, _snapshot())
+    nid = notifications[-1].nid
+    await _feed(subscriber, replace(_snapshot(), requests=[]))
+    notifier.invoke_action(nid, "allow")
+    subscriber._client.decide.assert_not_called()
+
+
+async def test_stop_closes_action_admission_before_transport_await(presentation) -> None:
+    subscriber, notifier, notifications = presentation
+    await _feed(subscriber, _snapshot())
+    nid = notifications[-1].nid
+    entered, release = asyncio.Event(), asyncio.Event()
 
     async def stop():
-        notifier.invoke_action(1, "allow")
-        await subscriber._on_event(_block(f"{CONTAINER}:2"))
+        entered.set()
+        await release.wait()
 
     subscriber._client.stop.side_effect = stop
+    stopping = asyncio.create_task(subscriber.stop())
+    try:
+        async with asyncio.timeout(BARRIER_TIMEOUT):
+            await entered.wait()
+            notifier.invoke_action(nid, "allow")
+            subscriber._client.decide.assert_not_called()
+            release.set()
+            await stopping
+    finally:
+        release.set()
+        await stopping
+
+
+async def test_explicit_restart_uses_a_fresh_presenter(presentation) -> None:
+    subscriber, _, notifications = presentation
+    subscriber._client.start = AsyncMock()
+    await _feed(subscriber, _snapshot())
     await subscriber.stop()
-    subscriber._client.verdict.assert_not_called()
-    closed.assert_called_once_with(1)
-    assert len(notifications) == 1
-    assert not subscriber._pending
+    await subscriber.start()
+    await _feed(subscriber, _snapshot(epoch="fresh-hub"))
+    assert notifications[-1].state == "pending"
+    assert notifications[-1].actions
+
+
+async def test_confirmation_does_not_imply_a_port_scoped_grant(presentation) -> None:
+    subscriber, _, notifications = presentation
+    await _feed(subscriber, _snapshot())
+    await _feed(subscriber, _snapshot("applied"))
+    assert notifications[-1].summary == f"Allowed: {DOMAIN}"
+    assert "Observed: TCP port 443" in notifications[-1].body
+    assert "Decision scope: destination (all ports)." in notifications[-1].body
+
+
+async def test_failed_notification_close_still_drains_lifecycle_tasks() -> None:
+    notifier = AsyncMock()
+    notifier.notify.return_value = 1
+    notifier.close.side_effect = RuntimeError("desktop closed")
+    client = MagicMock(stop=AsyncMock())
+    subscriber = EventSubscriber(notifier, client=client)
+    entered, drained = asyncio.Event(), asyncio.Event()
+
+    async def lifecycle():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            drained.set()
+
+    await _feed(subscriber, _snapshot())
+    subscriber._dispatch(lifecycle())
+    async with asyncio.timeout(BARRIER_TIMEOUT):
+        await entered.wait()
+        with pytest.raises(RuntimeError, match="desktop closed"):
+            await subscriber.stop()
+    assert drained.is_set()
     assert not subscriber._tasks
+    client.stop.assert_awaited_once()

@@ -59,6 +59,8 @@ from typing import TYPE_CHECKING
 _LAZY = {
     "ApprovalConflict": "terok_clearance.domain.approvals",
     "ApprovalInbox": "terok_clearance.domain.approvals",
+    "ApprovalPrompt": "terok_clearance.notifications.approvals",
+    "ApprovalPresenter": "terok_clearance.notifications.approvals",
     "ApprovalRefused": "terok_clearance.domain.approvals",
     "ApprovalRequest": "terok_clearance.domain.approvals",
     "ApprovalSnapshot": "terok_clearance.domain.approvals",
@@ -90,6 +92,8 @@ __all__ = [
     "ALL_NOTIFY_CATEGORIES",
     "ApprovalConflict",
     "ApprovalInbox",
+    "ApprovalPrompt",
+    "ApprovalPresenter",
     "ApprovalRefused",
     "ApprovalRequest",
     "ApprovalSnapshot",
@@ -163,6 +167,7 @@ if TYPE_CHECKING:  # keep IDEs and mypy seeing the full public surface
     from terok_clearance.domain.events import ClearanceEvent
     from terok_clearance.domain.verdict_ttl import parse_verdict_ttl
     from terok_clearance.hub.server import ClearanceHub
+    from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
     from terok_clearance.notifications.callback import CallbackNotifier, Notification
     from terok_clearance.notifications.factory import create_notifier
     from terok_clearance.verdict.client import VerdictClient

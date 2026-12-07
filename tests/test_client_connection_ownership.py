@@ -18,7 +18,7 @@ from .conftest import CONTAINER_SHORT_ID
 TIMEOUT = 5.0
 
 
-@pytest.mark.parametrize("operation", ["subscribe", "set_mute", "mutes"])
+@pytest.mark.parametrize("operation", ["subscribe", "watch", "set_mute", "mutes"])
 async def test_cancelled_handoff_closes_real_transport(
     operation: str, private_runtime_dir: Path, monkeypatch
 ) -> None:
@@ -31,7 +31,9 @@ async def test_cancelled_handoff_closes_real_transport(
             yield
 
     registry = VarlinkInterfaceRegistry()
-    registry.register_interface(Clearance1Interface(no_events, effects, effects, effects))
+    registry.register_interface(
+        Clearance1Interface(no_events, effects, effects, effects, no_events, effects)
+    )
     path = private_runtime_dir / "handoff.sock"
     server = await create_unix_server(registry.protocol_factory, path=str(path))
 
@@ -54,6 +56,7 @@ async def test_cancelled_handoff_closes_real_transport(
     client = client_module.ClearanceClient(socket_path=path)
     calls = {
         "subscribe": lambda: client.start(AsyncMock()),
+        "watch": lambda: client._run_approvals(AsyncMock()),
         "set_mute": lambda: client_module.set_container_mute(path, CONTAINER_SHORT_ID, True),
         "mutes": lambda: client_module.container_mutes(path),
     }

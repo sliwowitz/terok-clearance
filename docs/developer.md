@@ -86,7 +86,7 @@ wire/               — varlink interface definitions, typed errors, socket help
 hub/                — ClearanceHub varlink server + event ingester
 verdict/            — VerdictServer / VerdictClient (applies verdicts via `terok-shield allow|deny`)
 client/             — ClearanceClient (varlink RPC), EventSubscriber, MultiSocketSubscriber
-notifications/      — Notifier protocol, D-Bus notifier, null fallback, create_notifier()
+notifications/      — shared ApprovalPresenter, Notifier backends and factory
 runtime/            — shared serve() helpers for the standalone entry points
 cli/ + commands.py  — the `terok-clearance-hub` CLI registry
 __init__            — public API re-exports
@@ -121,11 +121,45 @@ deadline. Packet ports do not narrow today's grant. Duplicate observation IDs
 are not additional authorizations. This is not durable replay suppression:
 retired or discarded IDs are not retained as delivery receipts.
 
-The existing Shield wire API and its live-event subscribers remain unchanged;
-they do **not** yet consume the snapshot interface. Snapshot delivery to those
-frontends, persistence and reliable reader handoff are separate increments.
-`test_approval_enrollment.py` proves independent library reuse with a fake
-enrollment adapter, not an HTTP integration or a working computeMCP UI.
+### Presentation and Shield delivery
+
+`ApprovalPresenter(notifier, describe=..., decide=...)` is the reusable consumer.
+The adapter describes an immutable subject as `ApprovalPrompt` and receives the
+captured `ApprovalRequest` plus action in its async decision callback. Feed
+complete snapshots with `await presenter.update(snapshot)`; this admits state
+and schedules coalesced rendering without waiting for desktop I/O. The adapter
+owns source polling/watch tasks and calls `await presenter.close()` at shutdown.
+It neither shares a running Shield hub nor gains any new effect permissions.
+
+Shield's additive `WatchApprovals` stream sends a complete initial snapshot and
+current state thereafter. `Decide(epoch, request_id, revision, action)` references
+that exact binding; the hub chooses the effect subject. The random hub epoch
+fences stale client identity after replacement, **not** kernel/container runs.
+`EventSubscriber` projects this stream through the shared presenter. Its ordinary
+`Subscribe` stream remains lossy lifecycle/audit delivery and never reconstructs
+approval authority. Reader messages and legacy `Verdict` calls are unchanged.
+
+Read-only reconnect starts from current state; writes are never replayed.
+Unavailable sources disable Pending actions. Local claims prevent stale Pending
+snapshots from restoring actions. Matching Applied confirmation resolves Unknown;
+absence alone does not. Expired Pending/Applied requests disappear at the nearest
+admission deadline. Unknown/Applying are not silently expired.
+
+Multi-socket discovery retires vanished sources unless a child still has an
+unconfirmed decision. Such exceptional children keep their memory-only attention
+rows and read-only reconnect until confirmation or explicit UI stop. There is no
+persistent queue, history replay, repeated verdict or background reconciliation
+of uncertain effects. Reliable reader handoff and durable state remain separate
+work. Tests use controlled async barriers and temporary Unix sockets; no live
+firewall or desktop is needed for these invariants.
+
+Current `asyncvarlink` stream teardown has a dependency limitation: an idle
+server-side observer can remain registered after the client disconnects, until
+the next state change or hub shutdown. Its send-failure cleanup can also emit
+an un-awaited `aclose` warning. Local client transports are closed, but immediate
+server-side cleanup on arbitrary wire EOF is not guaranteed. This does not
+replay decisions or restore consumed authorization; it needs a separate
+transport-lifecycle fix, not a heartbeat or an approval retry loop.
 
 ### Verdict outcomes
 
@@ -138,16 +172,16 @@ deadline. Stream reconnection cannot close another decision's connection;
 a lost reply is never automatically retried.
 
 **Unknown** means application was not confirmed, not that policy is unchanged.
-It remains an attention-requiring, action-free notification. A confirmed
-reply resolves it; lifecycle invalidation removes the request. The existing
-wire event `verdict_applied` with `ok=false` carries this uncertainty without
-changing the Shield-facing API. Expiry limits new decisions, not remote
-effects already in flight.
+It remains an attention-requiring, action-free notification, explicitly warning
+that the action may have taken effect. A matching confirmed reply or Applied
+snapshot resolves it. Lifecycle invalidation removes hub ownership but cannot
+prove non-application to a UI with an unconfirmed claim, so that UI retains
+Unknown. The legacy `verdict_applied` event still carries `ok=false` for older
+consumers. Expiry limits new decisions, not remote effects already in flight.
 
-Shield's state is in-memory and live-delivered, not a durable approval inbox.
-Unknown records are retained until lifecycle invalidation or hub shutdown;
-they do not expire silently. Reconnection replay, running-instance fencing
-and serialization with external policy writers are not provided here.
+State is in-memory, not durable. Hub lifecycle invalidation or shutdown discards
+its retained records; UI shutdown discards its uncertainty rows. Running-instance
+fencing and serialization with external policy writers are not provided here.
 Consequently no **Repeat** action is exposed: opening that path requires a
 verified backend contract, not just another request to the same container name.
 

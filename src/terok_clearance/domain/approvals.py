@@ -12,7 +12,7 @@ loop; neither claims nor observations survive replacement of this instance.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from time import monotonic
@@ -183,7 +183,7 @@ class ApprovalInbox[T]:
                 self._publish()
         return outcome
 
-    async def watch(self) -> AsyncIterator[ApprovalSnapshot[T]]:
+    async def watch(self) -> AsyncGenerator[ApprovalSnapshot[T]]:
         """Yield an initial snapshot and coalesced current state until closed.
 
         Each observer retains one wakeup flag, not a queue of historical events.

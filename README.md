@@ -62,11 +62,13 @@ the privileged exec path isolated.
 
 ## What it provides
 
+- **Reusable approval library** — independent `ApprovalInbox` state and
+  `ApprovalPresenter` notifications; applications supply their own trusted adapter
 - **Async-first Python API** — `create_notifier()`, `Notifier`
   protocol, `DbusNotifier`, `CallbackNotifier`, `NullNotifier`
 - **Varlink hub** — `ClearanceHub`, `ClearanceClient`,
   `EventSubscriber` — the subscriber API operator UIs build on
-  (the TUI renders live verdicts through it)
+  (complete current approval snapshots, separate lifecycle/audit events)
 - **Multi-socket subscriber** — `MultiSocketSubscriber` multiplexes
   the per-container hub sockets at
   `$XDG_RUNTIME_DIR/terok/clearance/<short_id>/hub.sock`

@@ -17,6 +17,7 @@ from terok_clearance.client.subscriber import NOTIFY_BLOCKED, EventSubscriber
 from terok_clearance.commands import COMMANDS
 from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent
 from terok_clearance.notifications.callback import Notification
+from terok_clearance.wire.approvals import ShieldApproval, ShieldApprovalSnapshot
 
 from .conftest import CONTAINER, DEST_IP
 
@@ -106,22 +107,27 @@ class TestOnNotify:
         assert "\033[31m" in capsys.readouterr().out
 
     @pytest.mark.parametrize("lifecycle", ["container_exited", "shield_down", "shield_disengaged"])
-    async def test_lifecycle_retires_unknown(self, lifecycle: str) -> None:
-        """Subscriber retirement reaches the terminal's persistent attention list."""
+    async def test_lifecycle_cannot_retire_unknown(self, lifecycle: str) -> None:
+        """Only a matching confirmation or explicit UI stop retires uncertainty."""
         tc = _TerminalClearance()
         subscriber = EventSubscriber(
-            tc._notifier, client=Mock(), enabled_categories={NOTIFY_BLOCKED}
+            tc._notifier, client=Mock(stop=AsyncMock()), enabled_categories={NOTIFY_BLOCKED}
         )
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="connection_blocked", container=CONTAINER, request_id="1", dest=DEST_IP
+        event = ClearanceEvent(
+            type="connection_blocked", container=CONTAINER, request_id="1", dest=DEST_IP
+        )
+        await subscriber._on_approvals(
+            ShieldApprovalSnapshot(
+                "hub", [ShieldApproval(event, 1, "unknown", "allow", "")], True, ""
             )
         )
-        await subscriber._on_event(
-            ClearanceEvent(type="verdict_applied", container=CONTAINER, request_id="1", ok=False)
-        )
+        await subscriber._presenter._render_task
         assert tc._pending[1].state == "unknown"
         await subscriber._on_event(ClearanceEvent(type=lifecycle, container=CONTAINER))
+        await subscriber._on_approvals(ShieldApprovalSnapshot("hub", [], True, ""))
+        await subscriber._presenter._render_task
+        assert tc._pending[1].state == "unknown"
+        await subscriber.stop()
         assert not tc._pending
 
 

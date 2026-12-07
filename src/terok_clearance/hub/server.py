@@ -26,10 +26,11 @@ import contextlib
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from asyncvarlink import VarlinkInterfaceRegistry, VarlinkUnixServer, create_unix_server
 from asyncvarlink.serviceinterface import VarlinkServiceInterface
@@ -45,6 +46,7 @@ from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent, Dossi
 from terok_clearance.domain.verdict_ttl import DEFAULT_VERDICT_TTL, parse_verdict_ttl
 from terok_clearance.hub.ingester import EventIngester
 from terok_clearance.verdict.client import VerdictClient
+from terok_clearance.wire.approvals import ShieldApproval, ShieldApprovalSnapshot
 from terok_clearance.wire.errors import (
     InvalidAction,
     ShieldCliFailed,
@@ -60,18 +62,14 @@ _log = logging.getLogger(__name__)
 
 #: Depth of per-subscriber event queues.  Slow subscribers don't block
 #: fan-out to other clients — the hub drops their oldest events once
-#: this limit is reached.  Desktop popups + TUI rows are an instant-ish
-#: render surface, so a modest depth is plenty; keeping the queue
-#: bounded also prevents a stuck client from pinning arbitrary memory.
+#: this limit is reached. This queue carries lifecycle/audit only;
+#: approval authority uses a separate complete current-state stream.
 _SUBSCRIBER_QUEUE_DEPTH = 128
 
 #: Config-file key (under the ``clearance:`` section of
 #: ``~/.config/terok/config.yml``) holding the pending-verdict TTL.
 #: Human-readable duration (``24h``, ``30m``, ``7d``) or ``never``.
 VERDICT_TTL_CONFIG_KEY = "verdict_ttl"
-
-#: How often the background cleanup task scans for stale entries.
-_VERDICT_CLEANUP_INTERVAL = 300.0  # 5 minutes
 
 #: The only key a per-container hub accepts for its container: the 12-char
 #: short id the shield reader stamps on every event.  The reader takes the
@@ -314,6 +312,7 @@ class ClearanceHub:
 
         self._subscribers: set[asyncio.Queue[ClearanceEvent]] = set()
         self._inbox = ApprovalInbox(self._dispatch_verdict, clock=lambda: time.monotonic())
+        self._epoch = uuid4().hex
         self._stopping = False
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -379,6 +378,8 @@ class ClearanceHub:
                     apply_verdict=self._apply_verdict,
                     set_mute=self._set_mute,
                     mutes=self._mutes,
+                    approval_stream_factory=self._watch_approvals,
+                    decide=self._decide,
                 )
             )
             registry.register_interface(
@@ -559,15 +560,21 @@ class ClearanceHub:
         return removed
 
     async def _cleanup_loop(self) -> None:
-        """Periodically expire stale pending-verdict entries.
-
-        Runs until cancelled (hub shutdown).  The interval is deliberately
-        much shorter than any realistic TTL so entries expire close to
-        their deadline even if the hub is busy.
-        """
+        """Expire at the nearest admission deadline, rearming when inbox state changes."""
         while True:
-            await asyncio.sleep(_VERDICT_CLEANUP_INTERVAL)
             self._cleanup_stale_verdicts()
+            async with contextlib.aclosing(self._inbox.watch()) as changes:
+                snapshot = await anext(changes)
+                deadlines = [
+                    request.deadline
+                    for request in snapshot.requests
+                    if request.deadline is not None
+                    and request.state in {ApprovalState.PENDING, ApprovalState.APPLIED}
+                ]
+                delay = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(delay):
+                        await anext(changes)
 
     def _fan_out(self, event: ClearanceEvent) -> None:
         """Push *event* to every subscriber queue, dropping oldest on overflow.
@@ -583,6 +590,36 @@ class ClearanceHub:
             queue.put_nowait(event)
 
     # ── varlink method implementations ─────────────────────────────────
+
+    async def _watch_approvals(self) -> AsyncGenerator[ShieldApprovalSnapshot]:
+        """Project current authority directly, without replay or per-client event queues."""
+        self._cleanup_stale_verdicts()
+        async with contextlib.aclosing(self._inbox.watch()) as changes:
+            async for snapshot in changes:
+                yield ShieldApprovalSnapshot(
+                    epoch=self._epoch,
+                    requests=[
+                        ShieldApproval(
+                            event=request.subject.event(request.request_id),
+                            revision=request.revision,
+                            state=request.state.value,
+                            action=request.action,
+                            detail=sanitize(request.detail, max_len=_VERDICT_REASON_MAX_LEN),
+                        )
+                        for request in snapshot.requests
+                    ],
+                    available=snapshot.available,
+                    reason=snapshot.reason,
+                )
+
+    async def _decide(self, epoch: str, request_id: str, revision: int, action: str) -> bool:
+        """Refuse stale client identity before delegating the existing Shield verdict path."""
+        request = self._inbox.get(request_id)
+        if epoch != self._epoch or request is None or request.revision != revision:
+            raise UnknownRequest(request_id=request_id)
+        return await self._apply_verdict(
+            request.subject.container, request_id, request.subject.dest, action
+        )
 
     async def _subscribe(self) -> AsyncIterator[ClearanceEvent]:
         """Create a per-connection queue and yield events until the client goes.

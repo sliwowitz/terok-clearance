@@ -22,6 +22,8 @@ class TestPublicApi:
             "ALL_NOTIFY_CATEGORIES",
             "ApprovalConflict",
             "ApprovalInbox",
+            "ApprovalPrompt",
+            "ApprovalPresenter",
             "ApprovalRefused",
             "ApprovalRequest",
             "ApprovalSnapshot",

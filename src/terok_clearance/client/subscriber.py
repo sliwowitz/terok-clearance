@@ -3,16 +3,11 @@
 
 """Render clearance-hub events as desktop notifications.
 
-[`EventSubscriber`][terok_clearance.EventSubscriber] turns the event
-stream from one [`ClearanceClient`][terok_clearance.ClearanceClient]
-into calls on an injected
-[`Notifier`][terok_clearance.notifications.protocol.Notifier]: a block
-arrives, the operator sees a popup with Allow/Deny actions, clicks
-route back to the hub as a ``Verdict``.  Live-block dedup and
-shield-down popup tracking live here because they're presentation
-concerns; identity resolution does not — the shield reader resolves
-the orchestrator-supplied dossier at emit time and ships it on every
-event, so the renderer just reads it.
+[`EventSubscriber`][terok_clearance.EventSubscriber] projects complete approval
+snapshots through the shared presenter. Its separate ordinary event stream
+renders lifecycle/audit notices, never reconstructs approval authority. The
+shield reader supplies the dossier; this adapter captures the hub's immutable
+binding and identity fields without interpreting filesystem or container state.
 
 [`MultiSocketSubscriber`][terok_clearance.MultiSocketSubscriber] fans
 several per-container hubs into one notifier: it owns an
@@ -28,22 +23,30 @@ import glob
 import logging
 import os
 from collections.abc import Coroutine, Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from dbus_fast import Variant
 
 from terok_clearance.client.client import ClearanceClient
+from terok_clearance.domain.approvals import (
+    ApprovalRequest,
+    ApprovalSnapshot,
+    ApprovalState,
+    DecisionOutcome,
+)
 from terok_clearance.domain.events import (
     DOSSIER_CONTAINER_NAME,
     DOSSIER_NAME,
     DOSSIER_PROJECT,
     DOSSIER_TASK,
-    VERDICT_ACTIONS,
     ClearanceEvent,
     Dossier,
+    VerdictAction,
 )
+from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
+from terok_clearance.wire.approvals import ShieldApprovalSnapshot
 
 if TYPE_CHECKING:
     from terok_clearance.notifications.protocol import Notifier
@@ -100,12 +103,6 @@ ALL_NOTIFY_CATEGORIES: frozenset[str] = frozenset(
 # an actionable notification visible after the user clicks Allow/Deny
 # so the resolved state can overwrite it in place.
 
-_HINT_BLOCK_PENDING: dict[str, Any] = {
-    "urgency": Variant("y", 2),
-    "resident": Variant("b", True),
-}
-"""Pending-decision (ConnectionBlocked) — critical + resident."""
-
 _HINT_SECURITY_ALERT: dict[str, Any] = {
     "urgency": Variant("y", 2),
 }
@@ -124,13 +121,6 @@ _HINT_LIFECYCLE: dict[str, Any] = {
 """ContainerStarted / ContainerExited — low + transient."""
 
 _PROTO_NAMES: dict[int, str] = {6: "TCP", 17: "UDP"}
-
-
-def _wallclock_hhmmss() -> str:
-    """Return the current local time as ``HH:MM:SS`` for human-facing bodies."""
-    from datetime import datetime
-
-    return datetime.now().strftime("%H:%M:%S")  # noqa: DTZ005 - display-only
 
 
 def _identity_label(dossier: Dossier, fallback_id: str) -> str:
@@ -158,26 +148,6 @@ def _identity_line(dossier: Dossier, fallback_id: str) -> str:
     """First line of a notification body — a prefixed `_identity_label`."""
     prefix = "Task" if dossier.get(DOSSIER_PROJECT) and dossier.get(DOSSIER_TASK) else "Container"
     return f"{prefix}: {_identity_label(dossier, fallback_id)}"
-
-
-def _blocked_body(
-    dossier: Dossier,
-    fallback_id: str,
-    proto_name: str,
-    count: int,
-    first_seen: str,
-) -> str:
-    """Render the body for a ConnectionBlocked notification.
-
-    For the first block the body is two lines; on every subsequent hit
-    a third line carries the counter and the wall-clock time of the
-    first block so the operator can see at a glance "how often, for how
-    long" without opening an expanded view.
-    """
-    lines = [_identity_line(dossier, fallback_id), f"Protocol: {proto_name}"]
-    if count > 1:
-        lines.append(f"Blocked {count} times since {first_seen}")
-    return "\n".join(lines)
 
 
 class _NotifyIdentityKwargs(TypedDict):
@@ -212,40 +182,20 @@ def _notify_kwargs(dossier: Dossier) -> _NotifyIdentityKwargs:
     }
 
 
-@dataclass
-class _PendingBlock:
-    """One outstanding blocked-connection event awaiting an operator verdict.
+@dataclass(frozen=True)
+class _ShieldTarget:
+    """Immutable wire binding and display terms captured from one hub instance."""
 
-    ``dossier`` is captured at block time and reused when
-    ``verdict_applied`` lands so the resolved popup carries the same
-    identity the operator just clicked on, regardless of whether the
-    hub has since received a renamed-task event for the same container.
-    """
-
-    notification_id: int
-    container: str
+    epoch: str
     request_id: str
-    target: str
-    """Domain if the reader cached one, else the destination IP.
-
-    Serves as the verdict subject, the dedup key, and the resolved-title
-    string — varlink's ``Verdict`` call carries it as ``dest`` (the hub
-    dispatches to shield on shape: bare IP vs. dotted domain).
-    """
-    dossier: Dossier = field(default_factory=dict)
-    count: int = 1
-    first_seen: str = ""
-    state: str = "pending"
-    reason: str = ""
+    prompt: ApprovalPrompt
 
 
 class EventSubscriber:
     """Bridge clearance-hub events into desktop notifications.
 
-    Owns the presentation-layer state a rendering client needs: live-block
-    dedup keyed on ``(container, target)``, the tracked ``ShieldDown``
-    popup per container so ``ShieldUp`` can retire it, and verdict routing
-    through notifier action callbacks.
+    The shared presenter owns approval rows and local submission guards.
+    This adapter owns captured Shield bindings and lifecycle popups only.
 
     Args:
         notifier: Desktop notification backend (any ``Notifier`` works).
@@ -263,10 +213,8 @@ class EventSubscriber:
             interactive subset ``{blocked, verdict}`` so passive
             shield/container popups don't overrun the operator's
             tray.  Lifecycle hook dispatch
-            (``_dispatch_lifecycle``) and pending-state cleanup remain
-            unconditional — the gate fires only on the ``notify()``
-            call itself, so an embedded consumer's lifecycle callbacks
-            keep firing regardless of which categories are silenced.
+            callbacks remain unconditional. Disabling verdict confirmations
+            never hides an unconfirmed outcome from a displayed approval.
     """
 
     def __init__(
@@ -285,10 +233,10 @@ class EventSubscriber:
             if enabled_categories is None
             else frozenset(enabled_categories) & ALL_NOTIFY_CATEGORIES
         )
-        # request_id → pending block + its notification.
-        self._pending: dict[str, _PendingBlock] = {}
-        # Serialise presentation changes, never the remote verdict operation.
-        self._presentation_lock = asyncio.Lock()
+        self._approvals: ApprovalSnapshot[_ShieldTarget] = ApprovalSnapshot(
+            (), False, "Waiting for approval authority"
+        )
+        self._presenter = self._new_presenter()
         # container → notification_id of the active ShieldDown popup, so
         # ShieldUp can close the matching one before firing its brief
         # confirmation.  A stale "Shield DOWN" popup after shield is back
@@ -300,34 +248,45 @@ class EventSubscriber:
 
     # ── Lifecycle ─────────────────────────────────────────────────────
 
+    def _new_presenter(self) -> ApprovalPresenter[_ShieldTarget]:
+        """Bind a fresh presentation lifetime, including after an explicit UI restart."""
+        return ApprovalPresenter(
+            self._notifier,
+            describe=lambda target: target.prompt,
+            decide=self._decide,
+            notify_applied=NOTIFY_VERDICT in self._enabled_categories,
+        )
+
     async def start(self) -> None:
         """Connect to the clearance hub and begin rendering its event stream."""
+        if self._stopping:
+            self._presenter = self._new_presenter()
+            self._approvals = ApprovalSnapshot((), False, "Waiting for approval authority")
         self._stopping = False
-        await self._client.start(self._on_event)
+        await self._client.start(self._on_event, on_approvals=self._on_approvals)
         _log.info("clearance subscriber online")
 
     async def stop(self) -> None:
-        """Drain pending tasks and close the transport.
-
-        Closes the client first so no new handler tasks are scheduled,
-        then awaits the currently-tracked tasks to settle (with their
-        own ``CancelledError`` suppressed).  A bare ``sleep(0)`` would
-        yield only one loop turn — not enough for cancellation to
-        propagate through chained awaits — and ``tasks.clear()`` on its
-        own would drop references to tasks still writing to handles we
-        then close.
-        """
+        """Close action admission before awaiting transport and notification cleanup."""
         self._stopping = True
-        await self._client.stop()
-        tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
-        for container in {pending.container for pending in self._pending.values()}:
-            await self._purge_container(container)
-        self._shield_down_notifs.clear()
+        try:
+            await self._presenter.close()
+        finally:
+            try:
+                await self._client.stop()
+            finally:
+                tasks = list(self._tasks)
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                self._tasks.clear()
+                self._shield_down_notifs.clear()
+
+    @property
+    def has_unconfirmed(self) -> bool:
+        """Whether disappearance of the hub must preserve an uncertain decision."""
+        return self._presenter.has_unconfirmed
 
     def poke_reconnect(self) -> None:
         """Cut short any in-flight reconnect back-off — forwards to the client."""
@@ -370,22 +329,13 @@ class EventSubscriber:
             return
         dossier = event.dossier
         enabled = self._enabled_categories
-        if event.type == "connection_blocked":
-            if NOTIFY_BLOCKED in enabled:
-                async with self._presentation_lock:
-                    await self._handle_connection_blocked(event, dossier)
-        elif event.type == "verdict_applied":
-            async with self._presentation_lock:
-                await self._handle_verdict_applied(event)
-        elif event.type == "container_started":
+        if event.type == "container_started":
             _log.info("Container started: %s", event.container)
             if NOTIFY_CONTAINER_STARTED in enabled:
                 self._dispatch(self._notify_container_started(event.container, dossier))
             self._dispatch_lifecycle("on_container_started", event.container)
         elif event.type == "container_exited":
             _log.info("Container exited: %s (reason=%s)", event.container, event.reason)
-            # Pending purge is a state-cleanup concern, not a popup —
-            # always run it regardless of category gating.
             await self._handle_container_exited(event.container)
             if NOTIFY_CONTAINER_EXITED in enabled:
                 self._dispatch(
@@ -406,7 +356,6 @@ class EventSubscriber:
         elif event.type in {"shield_down", "shield_disengaged"}:
             allow_all = event.type == "shield_disengaged"
             _log.info("Shield down: %s (allow_all=%s)", event.container, allow_all)
-            await self._handle_shield_down(event.container)
             if NOTIFY_SHIELD_DOWN in enabled:
                 self._dispatch(
                     self._notify_shield_down(event.container, dossier, allow_all=allow_all)
@@ -416,152 +365,54 @@ class EventSubscriber:
                 event.container,
             )
 
-    # ── connection_blocked / verdict_applied handlers ─────────────────
+    # ── authoritative approval snapshots ────────────────────────────
 
-    async def _handle_connection_blocked(self, event: ClearanceEvent, dossier: Dossier) -> None:
-        """Prompt the operator to allow or deny a newly-blocked connection.
-
-        A live prompt for the same ``(container, target)`` is reused
-        instead of stacked — one decision, one target, one popup — and
-        the verdict routes to the latest ``request_id`` because that's
-        what the shield is blocking right now.
-
-        ``dossier`` arrives pre-sanitised from the hub's wire-format
-        boundary; every downstream helper can interpolate it directly.
-        """
-        target = event.domain or event.dest
-        existing = self._pending.get(event.request_id)
-        if existing is not None and existing.state != "pending":
+    async def _on_approvals(self, snapshot: ShieldApprovalSnapshot | None) -> None:
+        """Project complete authority; disconnect disables actions without erasing uncertainty."""
+        if self._stopping or NOTIFY_BLOCKED not in self._enabled_categories:
             return
-        if not target:
-            _log.warning(
-                "Dropping connection_blocked with empty dest and domain [%s]",
-                event.request_id,
+        if snapshot is None:
+            self._approvals = replace(
+                self._approvals, available=False, reason="Clearance hub unavailable"
             )
-            return
-        proto_name = _PROTO_NAMES.get(event.proto, str(event.proto))
-        _log.info(
-            "Blocked: %s:%d/%s (%s) [%s]",
-            target,
-            event.port,
-            proto_name,
-            event.container,
-            event.request_id,
+        else:
+            requests = []
+            for request in snapshot.requests:
+                event = request.event
+                dossier = event.dossier
+                target = event.domain or event.dest
+                prompt = ApprovalPrompt(
+                    title=target,
+                    body=f"{_identity_line(dossier, event.container)}\n"
+                    f"Observed: {_PROTO_NAMES.get(event.proto, str(event.proto))} port {event.port}\n"
+                    "Decision scope: destination (all ports).",
+                    container_id=event.container,
+                    **_notify_kwargs(dossier),
+                )
+                requests.append(
+                    ApprovalRequest(
+                        request_id=f"{snapshot.epoch}/{event.request_id}",
+                        subject=_ShieldTarget(snapshot.epoch, event.request_id, prompt),
+                        deadline=None,
+                        revision=request.revision,
+                        state=ApprovalState(request.state),
+                        action=request.action,
+                        detail=request.detail,
+                    )
+                )
+            self._approvals = ApprovalSnapshot(tuple(requests), snapshot.available, snapshot.reason)
+        await self._presenter.update(self._approvals)
+
+    async def _decide(
+        self, request: ApprovalRequest[_ShieldTarget], action: VerdictAction
+    ) -> DecisionOutcome:
+        """Send the captured epoch and binding once; the hub chooses the effect subject."""
+        return await self._client.decide(
+            request.subject.epoch, request.subject.request_id, request.revision, action
         )
-
-        prior = self._live_block_on(event.container, target)
-        count = prior.count + 1 if prior else 1
-        first_seen = prior.first_seen if prior else _wallclock_hhmmss()
-
-        nid = await self._notifier.notify(
-            f"Blocked: {target}:{event.port}",
-            _blocked_body(dossier, event.container, proto_name, count, first_seen),
-            actions=[(a, a.capitalize()) for a in VERDICT_ACTIONS],
-            hints=_HINT_BLOCK_PENDING,
-            timeout_ms=0,
-            replaces_id=prior.notification_id if prior else 0,
-            container_id=event.container,
-            state="pending",
-            **_notify_kwargs(dossier),
-        )
-        # A raising notify() must leave the prior record intact so the
-        # lifecycle handlers keep a handle on the orphan popup.
-        if prior is not None:
-            self._pending.pop(prior.request_id, None)
-        pending = self._pending[event.request_id] = _PendingBlock(
-            notification_id=nid,
-            container=event.container,
-            request_id=event.request_id,
-            target=target,
-            dossier=dossier,
-            count=count,
-            first_seen=first_seen,
-        )
-        await self._notifier.on_action(
-            nid,
-            lambda action: self._dispatch(self._send_verdict(pending, action)),
-        )
-
-    def _live_block_on(self, container: str, target: str) -> _PendingBlock | None:
-        """The pending block awaiting a verdict on this target, if any."""
-        for pending in self._pending.values():
-            if (
-                pending.state == "pending"
-                and pending.container == container
-                and pending.target == target
-            ):
-                return pending
-        return None
-
-    async def _handle_verdict_applied(self, event: ClearanceEvent) -> None:
-        """Replace the pending notification in place with the verdict outcome."""
-        pending = self._pending.get(event.request_id)
-        if pending is None:
-            return
-        if event.container != pending.container:
-            _log.warning(
-                "verdict_applied container mismatch for %s: event=%s pending=%s",
-                event.request_id,
-                event.container,
-                pending.container,
-            )
-            return
-        if not event.ok:
-            await self._show_unknown(pending, event.reason)
-            return
-        self._pending.pop(event.request_id)
-        if NOTIFY_VERDICT not in self._enabled_categories:
-            await self._notifier.close(pending.notification_id)
-            return
-        state = "allowed" if event.action == "allow" else "denied"
-        dossier = pending.dossier
-        try:
-            await self._notifier.notify(
-                f"{state.capitalize()}: {pending.target}",
-                _identity_line(dossier, pending.container),
-                replaces_id=pending.notification_id,
-                hints=_HINT_CONFIRMATION,
-                timeout_ms=-1,
-                container_id=pending.container,
-                state=state,
-                **_notify_kwargs(dossier),
-            )
-        except Exception:
-            _log.exception("Failed to display confirmed verdict for %s", pending.request_id)
-            try:
-                await self._notifier.close(pending.notification_id)
-            except Exception:
-                _log.exception("Failed to close resolved prompt for %s", pending.request_id)
-
-    async def _show_unknown(self, pending: _PendingBlock, reason: str = "") -> None:
-        """Retain an uncertain outcome for operator attention, without retry actions."""
-        pending.state = "unknown"
-        pending.reason = reason or pending.reason
-        try:
-            pending.notification_id = await self._notifier.notify(
-                f"Unknown: {pending.target}",
-                f"{_identity_line(pending.dossier, pending.container)}\n"
-                "The verdict outcome is unknown; access may have changed. Check the shield state."
-                + (f"\n{pending.reason}" if pending.reason else ""),
-                replaces_id=pending.notification_id,
-                hints=_HINT_BLOCK_PENDING,
-                timeout_ms=0,
-                container_id=pending.container,
-                state="unknown",
-                **_notify_kwargs(pending.dossier),
-            )
-        except Exception:
-            _log.exception("Failed to display Unknown verdict for %s", pending.request_id)
-
-    # ── shield_down / container_exited cleanup ────────────────────────
-
-    async def _handle_shield_down(self, container: str) -> None:
-        """Close pending block notifications for *container* — shield is off."""
-        await self._purge_container(container)
 
     async def _handle_container_exited(self, container: str) -> None:
-        """Clean pending blocks + any live ShieldDown popup when a container dies."""
-        await self._purge_container(container)
+        """Retire the lifecycle popup; approval retirement belongs to snapshots."""
         if (down_nid := self._shield_down_notifs.pop(container, None)) is not None:
             try:
                 await self._notifier.close(down_nid)
@@ -571,23 +422,6 @@ class EventSubscriber:
                     down_nid,
                     container,
                 )
-
-    async def _purge_container(self, container: str) -> None:
-        """Drop every pending block for *container* and close its popups."""
-        async with self._presentation_lock:
-            stale = [
-                pending for pending in self._pending.values() if pending.container == container
-            ]
-            for pending in stale:
-                self._pending.pop(pending.request_id, None)
-                try:
-                    await self._notifier.close(pending.notification_id)
-                except Exception:
-                    _log.exception(
-                        "Failed to close stale notification %d for %s",
-                        pending.notification_id,
-                        container,
-                    )
 
     # ── shield state / lifecycle popups ───────────────────────────────
 
@@ -664,50 +498,6 @@ class EventSubscriber:
             **_notify_kwargs(dossier),
         )
 
-    # ── verdict routing ───────────────────────────────────────────────
-
-    async def _send_verdict(self, pending: _PendingBlock, action: str) -> None:
-        """Claim this exact prompt once, then display any unconfirmed result as Unknown."""
-        async with self._presentation_lock:
-            if (
-                self._pending.get(pending.request_id) is not pending
-                or pending.state != "pending"
-                or action not in VERDICT_ACTIONS
-            ):
-                return
-            pending.state = "applying"
-            try:
-                pending.notification_id = await self._notifier.notify(
-                    f"Applying {action}: {pending.target}",
-                    _identity_line(pending.dossier, pending.container),
-                    replaces_id=pending.notification_id,
-                    hints=_HINT_BLOCK_PENDING,
-                    timeout_ms=0,
-                    container_id=pending.container,
-                    state="applying",
-                    **_notify_kwargs(pending.dossier),
-                )
-            except Exception:
-                _log.exception("Failed to display applying verdict for %s", pending.request_id)
-        try:
-            ok = await self._client.verdict(
-                pending.container, pending.request_id, pending.target, action
-            )
-        except Exception:
-            _log.exception("Unconfirmed verdict for %s", pending.request_id)
-            ok = False
-        async with self._presentation_lock:
-            if self._pending.get(pending.request_id) is pending:
-                await self._handle_verdict_applied(
-                    ClearanceEvent(
-                        type="verdict_applied",
-                        container=pending.container,
-                        request_id=pending.request_id,
-                        action=action,
-                        ok=ok,
-                    )
-                )
-
     # ── Internal helpers ──────────────────────────────────────────────
 
     def _dispatch(self, coro: Coroutine[Any, Any, None]) -> None:
@@ -768,7 +558,10 @@ class MultiSocketSubscriber:
     matching path on [`start`][terok_clearance.client.subscriber.MultiSocketSubscriber.start],
     re-scans every *rescan_interval_s* seconds to pick up sockets that
     appeared after start, and tears down child subscribers whose
-    sockets vanish.  All events fan into the same *notifier*.
+    sockets vanish, unless a decision remains Applying or Unknown. Those
+    exceptional children retain memory-only attention rows and read-only
+    reconnect until confirmation or explicit UI stop. All events fan into
+    the same *notifier*.
 
     A simple poll loop drives the rescan — no inotify dependency.  The
     overhead is one ``glob.glob`` call per interval, which is cheap
@@ -934,7 +727,9 @@ class MultiSocketSubscriber:
         current = set(glob.glob(self._socket_glob))
         existing = set(self._subscribers.keys())
         to_add = current - existing
-        to_remove = existing - current
+        to_remove = {
+            path for path in existing - current if not self._subscribers[path].has_unconfirmed
+        }
 
         if to_add:
             await asyncio.gather(
@@ -967,9 +762,10 @@ class MultiSocketSubscriber:
 
     async def _remove_socket(self, path: str) -> None:
         """Stop the child subscriber for *path* and forget it; log and skip on failure."""
-        subscriber = self._subscribers.pop(path, None)
-        if subscriber is None:
+        subscriber = self._subscribers.get(path)
+        if subscriber is None or subscriber.has_unconfirmed:
             return
+        del self._subscribers[path]
         try:
             await subscriber.stop()
         except Exception:

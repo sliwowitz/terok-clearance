@@ -33,7 +33,9 @@ from asyncvarlink import (
 )
 from asyncvarlink.error import VarlinkErrorReply
 
+from terok_clearance.domain.approvals import DecisionOutcome
 from terok_clearance.domain.events import ClearanceEvent
+from terok_clearance.wire.approvals import ShieldApprovalSnapshot
 from terok_clearance.wire.interface import Clearance1Interface
 from terok_clearance.wire.socket import default_clearance_socket_path
 
@@ -43,6 +45,7 @@ _log = logging.getLogger(__name__)
 _VERDICT_RPC_TIMEOUT_S = 30.0
 
 EventCallback = Callable[[ClearanceEvent], Awaitable[None]]
+ApprovalCallback = Callable[[ShieldApprovalSnapshot | None], Awaitable[None]]
 
 
 @contextlib.asynccontextmanager
@@ -149,6 +152,8 @@ class ClearanceClient:
         self._rpc_protocols: set[VarlinkClientProtocol] = set()
         self._generation = 0
         self._stream_task: asyncio.Task[None] | None = None
+        self._approval_task: asyncio.Task[None] | None = None
+        self._approval_generation = 0
         self._stopping = False
         # Set by [`poke_reconnect`][terok_clearance.client.client.ClearanceClient.poke_reconnect]; awaited inside the back-off
         # window.  Constructed here (not lazily) so a focus-gain poke
@@ -156,7 +161,9 @@ class ClearanceClient:
         # iteration isn't silently dropped.
         self._reconnect_poke = asyncio.Event()
 
-    async def start(self, on_event: EventCallback) -> None:
+    async def start(
+        self, on_event: EventCallback, *, on_approvals: ApprovalCallback | None = None
+    ) -> None:
         """Open the subscription and begin relaying events to *on_event*.
 
         The initial connect is awaited synchronously so callers see
@@ -165,12 +172,17 @@ class ClearanceClient:
         Subsequent drops are handled by `_run_stream`'s internal
         reconnect loop so long-running consumers (TUI, notifier)
         survive a ``systemctl restart terok-clearance`` without
-        restarting themselves.
+        restarting themselves. Optional *on_approvals* receives independent
+        complete snapshots, or ``None`` while unavailable. It must admit state
+        promptly rather than wait for desktop rendering. Each read-only
+        reconnection begins with current authority; no decision is replayed.
         """
         self._on_event = on_event
         self._stopping = False
         await self._connect()
         self._stream_task = asyncio.create_task(self._run_stream())
+        if on_approvals is not None:
+            self._approval_task = asyncio.create_task(self._run_approvals(on_approvals))
 
     async def _connect(self) -> None:
         """Open the subscription connection and build its proxy.
@@ -203,6 +215,12 @@ class ClearanceClient:
         """Fence opening calls, close active connections and await the stream task."""
         self._stopping = True
         self._generation += 1
+        self._approval_generation += 1
+        if self._approval_task is not None:
+            self._approval_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._approval_task
+            self._approval_task = None
         for protocol in tuple(self._rpc_protocols):
             with contextlib.suppress(Exception):
                 protocol.close()
@@ -280,6 +298,57 @@ class ClearanceClient:
             with contextlib.suppress(Exception):
                 protocol.close()
 
+    async def decide(
+        self, epoch: str, request_id: str, revision: int, action: str
+    ) -> DecisionOutcome:
+        """Submit one observed approval binding once, preserving uncertainty on reply loss."""
+        try:
+            async with self._rpc_connection() as proxy:
+                reply = await proxy.Decide(
+                    epoch=epoch, request_id=request_id, revision=revision, action=action
+                )
+            return DecisionOutcome(bool(reply["ok"]))
+        except Exception as exc:
+            _log.warning("Decision outcome unconfirmed for %s: %s", request_id, exc)
+            return DecisionOutcome(False, str(exc))
+
+    async def _run_approvals(self, callback: ApprovalCallback) -> None:
+        """Reconnect the read-only snapshot stream; each connection starts from current state."""
+        backoff = 1.0
+        while not self._stopping:
+            self._approval_generation += 1
+            generation = self._approval_generation
+            try:
+                async with _one_shot(self._socket_path) as proxy:
+                    async for reply in proxy.WatchApprovals():
+                        if generation != self._approval_generation:
+                            return
+                        await self._deliver_approval(callback, reply["snapshot"])
+                        backoff = 1.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log.info("approval stream unavailable (%s); reconnecting", exc)
+            if generation != self._approval_generation:
+                return
+            await self._deliver_approval(callback, None)
+            try:
+                await asyncio.wait_for(self._reconnect_poke.wait(), timeout=backoff)
+            except TimeoutError:
+                backoff = min(backoff * 2, self._MAX_RECONNECT_BACKOFF_S)
+            else:
+                self._reconnect_poke.clear()
+
+    @staticmethod
+    async def _deliver_approval(
+        callback: ApprovalCallback, snapshot: ShieldApprovalSnapshot | None
+    ) -> None:
+        """Keep a consumer failure from ending subsequent authority observations."""
+        try:
+            await callback(snapshot)
+        except Exception:
+            _log.exception("approval callback failed")
+
     async def set_mute(self, container: str, muted: bool) -> bool | None:
         """Mute or unmute *container*'s prompts via the hub's ``SetMute`` RPC.
 
@@ -321,10 +390,9 @@ class ClearanceClient:
     async def _run_stream(self) -> None:
         """Pump Subscribe() events into the user callback, reconnecting on drop.
 
-        Events that occur during the disconnected window are lost —
-        the hub holds no per-subscriber replay buffer, and snapshot-
-        style reconciliation (re-query container state on reconnect)
-        belongs to individual consumers.
+        Lifecycle/audit events during a disconnected window are lost. Approval
+        authority is delivered by the separate current-state snapshot stream,
+        never reconstructed from these events.
         """
         if self._sub_proxy is None:
             raise RuntimeError("ClearanceClient._run_stream called before connect()")

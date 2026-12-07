@@ -239,7 +239,9 @@ async def test_real_socket_ownership_at_connect_and_reply_loss(
         return True
 
     registry = VarlinkInterfaceRegistry()
-    registry.register_interface(Clearance1Interface(no_events, apply, AsyncMock(), AsyncMock()))
+    registry.register_interface(
+        Clearance1Interface(no_events, apply, AsyncMock(), AsyncMock(), no_events, AsyncMock())
+    )
     client._socket_path = private_runtime_dir / "clearance.sock"
     server = await create_unix_server(registry.protocol_factory, path=str(client._socket_path))
 

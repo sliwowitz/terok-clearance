@@ -48,6 +48,7 @@ def stub_event_subscriber(
         instance.notifier = notifier
         instance.socket_path = socket_path
         instance.enabled_categories = enabled_categories
+        instance.has_unconfirmed = False
         instance.start = AsyncMock()
         instance.stop = AsyncMock()
         created[str(socket_path)] = instance
@@ -266,6 +267,7 @@ class TestSubscriberFailureIsSkipped:
                 instance.start = AsyncMock(side_effect=ConnectionError("nope"))
             else:
                 instance.start = AsyncMock()
+            instance.has_unconfirmed = False
             instance.stop = AsyncMock()
             created[str(socket_path)] = instance
             return instance
@@ -418,3 +420,60 @@ class TestMute:
             assert await sub.is_muted(CONTAINER_SHORT_ID) is None
         finally:
             await sub.stop()
+
+
+async def test_vanished_source_retains_only_unconfirmed_child(
+    tmp_path: Path, stub_event_subscriber: dict[str, MagicMock]
+) -> None:
+    """Neither a scan nor its deferred removal may erase a claimed decision."""
+    sock = _write_socket(tmp_path, "uncertain.sock")
+    sub = MultiSocketSubscriber(MagicMock(), socket_glob=str(tmp_path / "*.sock"))
+    await sub.start()
+    try:
+        child = stub_event_subscriber[str(sock)]
+        child.has_unconfirmed = True
+        sock.unlink()
+        await sub._reconcile()
+        await sub._remove_socket(str(sock))  # recheck after an earlier scan's await
+        child.stop.assert_not_awaited()
+        assert str(sock) in sub._subscribers
+        child.has_unconfirmed = False
+        await sub._reconcile()
+        child.stop.assert_awaited_once()
+        assert str(sock) not in sub._subscribers
+    finally:
+        await sub.stop()
+
+
+async def test_claim_during_parallel_discovery_prevents_retirement(
+    tmp_path: Path, stub_event_subscriber: dict[str, MagicMock], monkeypatch
+) -> None:
+    """The disappearance check must be adjacent to closing action admission."""
+    sock = _write_socket(tmp_path, "old.sock")
+    sub = MultiSocketSubscriber(MagicMock(), socket_glob=str(tmp_path / "*.sock"))
+    await sub.start()
+    child = stub_event_subscriber[str(sock)]
+    sock.unlink()
+    _write_socket(tmp_path, "new.sock")
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_add = sub._add_socket
+
+    async def delayed_add(path):
+        entered.set()
+        await release.wait()
+        await original_add(path)
+
+    monkeypatch.setattr(sub, "_add_socket", delayed_add)
+    scanning = asyncio.create_task(sub._reconcile())
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            child.has_unconfirmed = True
+            release.set()
+            await scanning
+        child.stop.assert_not_awaited()
+        assert str(sock) in sub._subscribers
+    finally:
+        release.set()
+        await scanning
+        await sub.stop()

@@ -272,9 +272,8 @@ async def test_a_tier_refusal_explains_itself_in_the_popup(hub: ClearanceHub) ->
     """The security tier's "use an override" line reaches the operator, not just a log.
 
     The whole path: the reader's prompt, the operator's Allow click, the
-    subscriber's ``Verdict``, shield's refusal,
-    and the hub's ``verdict_applied`` fan-out, which is what the failure
-    popup is drawn from.
+    subscriber's ``Decide``, shield's refusal,
+    and the hub's authoritative Unknown snapshot.
     """
     hub._verdict_client.apply = AsyncMock(return_value=(False, TIER_REFUSAL_STDERR))
     notifier = AsyncMock()
